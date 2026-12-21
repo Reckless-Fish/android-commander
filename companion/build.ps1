@@ -1,0 +1,84 @@
+param(
+    [switch]$SkipInstall,
+    [string]$Serial = ""
+)
+# Builds the Commander Agent APK using only Android SDK build-tools + Android Studio JBR.
+$ErrorActionPreference = "Continue"
+
+$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+Set-Location $root
+
+$sdk = Join-Path $env:LOCALAPPDATA "Android\Sdk"
+$bt = Join-Path $sdk "build-tools\36.0.0"
+$androidJar = Join-Path $sdk "platforms\android-37.0\android.jar"
+$jdk = "C:\Program Files\Android\Android Studio\jbr"
+$adb = Join-Path $sdk "platform-tools\adb.exe"
+$py = "C:\Users\Pramod Kumar Kohli\Developer\video-use\.venv\Scripts\python.exe"
+if (-not (Test-Path $py)) { $py = "python" }
+
+$env:JAVA_HOME = $jdk
+$env:Path = "$jdk\bin;$env:Path"
+
+foreach ($p in @($bt, $androidJar, $jdk)) {
+    if (-not (Test-Path $p)) { throw "Missing required path: $p" }
+}
+
+$build = Join-Path $root "build"
+if (Test-Path $build) { Remove-Item $build -Recurse -Force }
+New-Item -ItemType Directory -Path $build, "$build\gen", "$build\classes", "$build\dex" -Force | Out-Null
+
+$aapt2 = Join-Path $bt "aapt2.exe"
+$d8 = Join-Path $bt "d8.bat"
+$zipalign = Join-Path $bt "zipalign.exe"
+$apksigner = Join-Path $bt "apksigner.bat"
+$javac = Join-Path $jdk "bin\javac.exe"
+$keytool = Join-Path $jdk "bin\keytool.exe"
+
+Write-Host "[1/7] aapt2 compile resources"
+& $aapt2 compile --dir res -o "$build\res.zip"
+if ($LASTEXITCODE -ne 0) { throw "aapt2 compile failed ($LASTEXITCODE)" }
+
+Write-Host "[2/7] aapt2 link"
+& $aapt2 link -o "$build\base.apk" -I $androidJar --manifest AndroidManifest.xml --java "$build\gen" --min-sdk-version 26 --target-sdk-version 34 "$build\res.zip" --auto-add-overlay
+if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed ($LASTEXITCODE)" }
+
+Write-Host "[3/7] javac"
+$sources = @()
+$sources += (Get-ChildItem -Recurse -Filter *.java (Join-Path $root "src") | ForEach-Object { $_.FullName })
+$sources += (Get-ChildItem -Recurse -Filter *.java "$build\gen" | ForEach-Object { $_.FullName })
+& $javac -source 8 -target 8 -bootclasspath $androidJar -d "$build\classes" $sources
+if ($LASTEXITCODE -ne 0) { throw "javac failed ($LASTEXITCODE)" }
+
+Write-Host "[4/7] d8 -> classes.dex"
+$classes = @(Get-ChildItem -Recurse -Filter *.class "$build\classes" | ForEach-Object { $_.FullName })
+& $d8 --min-api 26 --lib $androidJar --output "$build\dex" $classes
+if ($LASTEXITCODE -ne 0) { throw "d8 failed ($LASTEXITCODE)" }
+
+Write-Host "[5/7] package classes.dex into APK"
+& $py (Join-Path $root "adddex.py") "$build\base.apk" "$build\dex\classes.dex"
+if ($LASTEXITCODE -ne 0) { throw "adddex failed ($LASTEXITCODE)" }
+
+Write-Host "[6/7] zipalign"
+& $zipalign -f -p 4 "$build\base.apk" "$build\aligned.apk"
+if ($LASTEXITCODE -ne 0) { throw "zipalign failed ($LASTEXITCODE)" }
+
+Write-Host "[7/7] sign"
+$ks = Join-Path $root "agent.keystore"
+if (-not (Test-Path $ks)) {
+    & $keytool -genkeypair -keystore $ks -storepass android -keypass android -alias agent -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Commander Agent, O=Local, C=IN" 2>$null
+    if ($LASTEXITCODE -ne 0) { throw "keytool failed ($LASTEXITCODE)" }
+}
+$out = Join-Path $root "AndroidCommanderAgent.apk"
+if (Test-Path $out) { Remove-Item $out -Force }
+& $apksigner sign --ks $ks --ks-pass pass:android --key-pass pass:android --ks-key-alias agent --out $out "$build\aligned.apk"
+if ($LASTEXITCODE -ne 0) { throw "apksigner failed ($LASTEXITCODE)" }
+& $apksigner verify --print-certs $out | Select-Object -First 3
+Write-Host "Built: $out"
+
+if (-not $SkipInstall) {
+    Write-Host "Installing on device..."
+    $target = @()
+    if ($Serial -ne "") { $target = @("-s", $Serial) }
+    & $adb @target install -r $out
+    if ($LASTEXITCODE -ne 0) { throw "adb install failed ($LASTEXITCODE)" }
+}

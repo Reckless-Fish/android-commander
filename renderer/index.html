@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'" />
+  <title>Android Commander</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<div class="atmosphere" aria-hidden="true">
+  <div class="atmo-grid"></div>
+  <div class="atmo-glow g1"></div>
+  <div class="atmo-glow g2"></div>
+  <div class="atmo-glow g3"></div>
+  <div class="atmo-scan"></div>
+  <div class="atmo-vignette"></div>
+</div>
+
+<div id="app">
+  <!-- ============================ SIDEBAR ============================ -->
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark"><span>AC</span><i class="brand-pulse"></i></div>
+      <div class="brand-text">
+        <div class="brand-name">Android Commander</div>
+        <div class="brand-sub">device ops console</div>
+      </div>
+    </div>
+
+    <nav id="nav" aria-label="Sections">
+      <button data-tab="mirror" class="active"><i class="nav-ic">◈</i><span>Mirror &amp; Control</span><kbd>1</kbd></button>
+      <button data-tab="track"><i class="nav-ic">◎</i><span>Tracking</span><kbd>2</kbd></button>
+      <button data-tab="apps"><i class="nav-ic">▦</i><span>Apps</span><kbd>3</kbd></button>
+      <button data-tab="files"><i class="nav-ic">▤</i><span>Files</span><kbd>4</kbd></button>
+      <button data-tab="notifications"><i class="nav-ic">◉</i><span>Notifications</span><kbd>5</kbd></button>
+      <button data-tab="shell"><i class="nav-ic">›_</i><span>Shell &amp; Logcat</span><kbd>6</kbd></button>
+      <button data-tab="tools"><i class="nav-ic">⚙</i><span>Tools &amp; Agent</span><kbd>7</kbd></button>
+    </nav>
+
+    <div class="side-foot">
+      <div class="side-readout">
+        <div class="sr-row"><span class="sr-k">link</span><span class="sr-v" id="sideLink">offline</span></div>
+        <div class="sr-row"><span class="sr-k">agent</span><span class="sr-v" id="sideAgent">—</span></div>
+        <div class="sr-row"><span class="sr-k">adb</span><span class="sr-v" id="sideAdb" title="">—</span></div>
+      </div>
+      <div class="side-device"><i class="led" id="devLed"></i><span id="sideDevice">No device linked</span></div>
+    </div>
+  </aside>
+
+  <!-- ============================== MAIN ============================== -->
+  <main>
+    <header class="topbar">
+      <div class="dev-chip">
+        <i class="led" id="chipLed"></i>
+        <select id="deviceSelect" aria-label="Device"><option value="">— no devices —</option></select>
+        <button id="refreshDevices" class="icon-btn" title="Rescan ADB devices">↻</button>
+      </div>
+
+      <div class="top-pills">
+        <span class="tp"><em>AGENT</em><b id="topAgent">offline</b></span>
+        <span class="tp"><em>MIRROR</em><b id="topMirror">idle</b></span>
+        <span class="tp"><em>TRANSPORT</em><b id="topLink">—</b></span>
+      </div>
+
+      <span class="spacer"></span>
+
+      <button id="openPalette" class="palette-btn" title="Command palette (Ctrl+K)">
+        <span class="pb-ic">⌘</span> Commands <span class="kbd">Ctrl</span><span class="kbd">K</span>
+      </button>
+
+      <div class="clock" title="Local time">
+        <b id="clockTime">--:--:--</b>
+        <span id="clockDate">—</span>
+      </div>
+
+      <button id="toggleConnect" class="btn accent">＋ Link device</button>
+    </header>
+
+    <!-- ------------------------ connect drawer ------------------------ -->
+    <div id="connectPanel" class="connect-panel hidden">
+      <div class="connect-grid">
+        <div class="connect-card">
+          <div class="cc-head"><span class="cc-num">01</span><h4>Wi-Fi / Network ADB</h4></div>
+          <p class="muted">Phone and PC on the same network. Android 11+ needs wireless-debugging pairing (02) or a one-time USB handoff below.</p>
+          <div class="row">
+            <input id="netAddr" placeholder="192.168.1.42:5555" spellcheck="false" />
+            <button id="btnNetConnect" class="btn primary">Connect</button>
+            <button id="btnNetDisconnect" class="btn">Disconnect</button>
+          </div>
+          <div class="row wrap">
+            <button id="btnEnableWifi" class="btn ghost">Enable Wi-Fi ADB on USB device</button>
+            <button id="btnUseUsb" class="btn ghost">Switch back to USB</button>
+          </div>
+        </div>
+        <div class="connect-card">
+          <div class="cc-head"><span class="cc-num">02</span><h4>Wireless debugging pairing</h4></div>
+          <p class="muted">Developer options → Wireless debugging → Pair device with pairing code. Paste the IP:port and the 6-digit code.</p>
+          <div class="row">
+            <input id="pairAddr" placeholder="192.168.1.42:37123" spellcheck="false" />
+            <input id="pairCode" placeholder="6-digit code" class="narrow" spellcheck="false" />
+            <button id="btnPair" class="btn primary">Pair</button>
+          </div>
+          <div id="pairStatus" class="pair-status muted small"></div>
+        </div>
+        <div class="connect-card">
+          <div class="cc-head"><span class="cc-num">03</span><h4>USB</h4></div>
+          <p class="muted">Plug the phone in with a data cable, enable <strong>USB debugging</strong>, accept the RSA prompt on the phone. It shows up in the device chip automatically.</p>
+        </div>
+        <div class="connect-card">
+          <div class="cc-head"><span class="cc-num">04</span><h4>Remote / mobile data</h4></div>
+          <p class="muted">ADB cannot cross carrier NAT. Use a VPN or tunnel (e.g. Tailscale) and connect to that IP:port — or reach the Companion Agent endpoint (<code>:8765</code>) directly from any network that can see the phone.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="content">
+
+      <!-- ========================= MIRROR ========================= -->
+      <section id="tab-mirror" class="tab active">
+        <div class="mirror-layout">
+          <div class="mirror-stage">
+            <div class="stage-hud">
+              <span class="hud-chip live" id="hudLive"><i></i>LIVE</span>
+              <span class="hud-chip" id="hudRes">—</span>
+              <span class="hud-chip" id="hudFps">0 fps</span>
+              <span class="hud-chip hidden" id="hudErr"></span>
+              <span class="spacer"></span>
+              <canvas id="fpsSpark" width="132" height="30" title="Frame rate history"></canvas>
+              <button id="btnMirrorFull" class="icon-btn" title="Fullscreen stage">⤢</button>
+              <button id="btnMirrorToggle" class="btn primary">▶ Start mirror</button>
+            </div>
+
+            <div class="phone-stage" id="phoneStage">
+              <div class="stage-glow"></div>
+              <div class="phone-bezel" id="phoneBezel">
+                <div class="bezel-cam"></div>
+                <img id="mirrorImg" alt="Live device screen" draggable="false" />
+                <div class="screen-scan"></div>
+                <div class="screen-vignette"></div>
+                <div id="mirrorPlaceholder" class="placeholder">
+                  <div class="ph-ring"><span>◎</span></div>
+                  <div class="ph-title">No signal</div>
+                  <div class="ph-text">Select a device and press <strong>Start mirror</strong></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="stage-bar">
+              <div class="seg" id="qualitySeg" role="group" aria-label="Mirror quality">
+                <button data-q="380">Smooth</button>
+                <button data-q="520" class="on">Balanced</button>
+                <button data-q="720">Sharp</button>
+              </div>
+              <span class="muted small" id="mirrorStatus">idle</span>
+              <span class="spacer"></span>
+              <span class="muted small">click = tap · drag = swipe</span>
+            </div>
+          </div>
+
+          <aside class="deck">
+            <div class="deck-block">
+              <div class="block-label"><span>Input deck</span><i class="mini-led"></i></div>
+              <div class="dpad">
+                <button data-key="up" class="dp up" title="D-pad up">▲</button>
+                <button data-key="left" class="dp left" title="D-pad left">◀</button>
+                <button data-key="center" class="dp center" title="D-pad center">●</button>
+                <button data-key="right" class="dp right" title="D-pad right">▶</button>
+                <button data-key="down" class="dp down" title="D-pad down">▼</button>
+              </div>
+              <div class="key-row">
+                <button data-key="back">◀ Back</button>
+                <button data-key="home">⌂ Home</button>
+                <button data-key="appswitch">▢ Recents</button>
+              </div>
+              <div class="key-row">
+                <button data-key="power">⏻ Power</button>
+                <button data-key="volumeup">Vol +</button>
+                <button data-key="volumedown">Vol −</button>
+                <button data-key="enter">⏎</button>
+                <button data-key="del">⌫</button>
+                <button data-key="wakeup">Wake</button>
+              </div>
+            </div>
+
+            <div class="deck-block">
+              <div class="block-label"><span>Type text</span><i class="mini-led"></i></div>
+              <div class="prompt-row">
+                <span class="prompt">❯</span>
+                <input id="textInput" placeholder="type on device…" spellcheck="false" />
+                <button id="btnSendText" class="btn primary">Send</button>
+              </div>
+              <p class="muted small deck-note">ASCII only — Android's <code>input text</code> injector has no Unicode support.</p>
+            </div>
+
+            <div class="deck-block">
+              <div class="block-label"><span>Quick actions</span><i class="mini-led"></i></div>
+              <div class="chip-row">
+                <button class="chip" data-quick="url">Open URL…</button>
+                <button class="chip" data-quick="unlock">Unlock</button>
+                <button class="chip" data-quick="screenshot">Screenshot → PC</button>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- ========================= TRACK ========================= -->
+      <section id="tab-track" class="tab">
+        <div class="tab-head">
+          <h2><span class="hash">//</span> Live tracking</h2>
+          <span class="spacer"></span>
+          <label class="switch" title="Poll the device every 3 seconds">
+            <input type="checkbox" id="trackAuto" checked />
+            <span class="sw-track"><span class="sw-knob"></span></span>
+            auto-refresh <em>3s</em>
+          </label>
+          <button id="btnTrackRefresh" class="btn">↻ Refresh now</button>
+        </div>
+
+        <div class="readout" id="sysReadout">
+          <div class="readout-head">
+            <span class="term-dots"><i></i><i></i><i></i></span>
+            <span class="readout-title">system.readout</span>
+            <span class="badge-live" id="readoutLive"><i></i>LIVE</span>
+            <span class="spacer"></span>
+            <span class="muted small" id="readoutSync">awaiting first poll</span>
+          </div>
+          <div class="readout-body" id="readoutBody"></div>
+        </div>
+
+        <div class="track-grid" id="trackGrid">
+          <div class="card c-empty"><div class="placeholder small">No data yet — select a device.</div></div>
+        </div>
+      </section>
+
+      <!-- ========================= APPS ========================= -->
+      <section id="tab-apps" class="tab">
+        <div class="tab-head">
+          <h2><span class="hash">//</span> Installed apps <span id="appsCount" class="muted small"></span></h2>
+          <span class="spacer"></span>
+          <div class="search-box"><span>⌕</span><input id="appsSearch" placeholder="Filter packages…" spellcheck="false" /></div>
+          <button id="btnAppsRefresh" class="btn">↻ Refresh</button>
+          <button id="btnAppsInstall" class="btn primary">＋ Install APK…</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table" id="appsTable">
+            <thead><tr><th>Package</th><th>State</th><th class="right">Actions</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <pre id="appsOutput" class="output hidden"></pre>
+      </section>
+
+      <!-- ========================= FILES ========================= -->
+      <section id="tab-files" class="tab">
+        <div class="tab-head">
+          <h2><span class="hash">//</span> Files</h2>
+          <span class="spacer"></span>
+          <button id="btnFilesUp" class="btn" title="Parent folder">↑ Up</button>
+          <div class="search-box wide"><span>▸</span><input id="filesPath" placeholder="/sdcard" spellcheck="false" /></div>
+          <button id="btnFilesGo" class="btn">Go</button>
+          <button id="btnFilesMkdir" class="btn">＋ Folder</button>
+          <button id="btnFilesPush" class="btn primary">↑ Push file…</button>
+          <button id="btnFilesRefresh" class="icon-btn" title="Refresh folder">↻</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table" id="filesTable">
+            <thead><tr><th>Name</th><th>Size</th><th>Modified</th><th class="right">Actions</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <pre id="filesOutput" class="output hidden"></pre>
+      </section>
+
+      <!-- ========================= NOTIFICATIONS ========================= -->
+      <section id="tab-notifications" class="tab">
+        <div class="tab-head">
+          <h2><span class="hash">//</span> Notifications</h2>
+          <span class="spacer"></span>
+          <span class="muted small" id="notifMeta"></span>
+          <button id="btnNotifRefresh" class="btn">↻ Refresh</button>
+        </div>
+        <div id="notifList" class="notif-list"></div>
+      </section>
+
+      <!-- ========================= SHELL ========================= -->
+      <section id="tab-shell" class="tab">
+        <div class="shell-grid">
+          <div class="shell-pane">
+            <div class="pane-head">
+              <h2><span class="hash">//</span> adb shell</h2>
+              <span class="spacer"></span>
+              <button id="btnShellClear" class="btn ghost small-btn">Clear</button>
+            </div>
+            <div id="shellLog" class="terminal"></div>
+            <div class="prompt-row terminal-prompt">
+              <span class="prompt">❯</span>
+              <input id="shellInput" placeholder="getprop ro.build.version.release   (↑/↓ history)" spellcheck="false" autocomplete="off" />
+              <button id="btnShellRun" class="btn primary">Run</button>
+            </div>
+          </div>
+          <div class="shell-pane">
+            <div class="pane-head">
+              <h2><span class="hash">//</span> logcat</h2>
+              <span class="spacer"></span>
+              <div class="search-box narrow"><span>⌕</span><input id="logFilter" placeholder="filter lines…" spellcheck="false" /></div>
+              <select id="logLines" title="Lines to dump">
+                <option>100</option><option selected>300</option><option>800</option><option>2000</option>
+              </select>
+              <button id="btnLogcatLive" class="btn live-btn" title="Stream logcat in real time">● LIVE</button>
+              <button id="btnLogcatDump" class="btn">Dump</button>
+              <button id="btnLogcatClear" class="btn ghost small-btn">Clear</button>
+            </div>
+            <pre id="logcatOut" class="terminal"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========================= TOOLS ========================= -->
+      <section id="tab-tools" class="tab">
+        <div class="tab-head"><h2><span class="hash">//</span> Tools &amp; Companion Agent</h2></div>
+        <div class="tools-grid">
+          <div class="card agent-card">
+            <div class="card-head">
+              <h3>Companion Agent</h3>
+              <span class="badge" id="agentPill">checking…</span>
+            </div>
+            <p class="muted">On-device app that adds live GPS/network location, real notification content and a heartbeat endpoint on port 8765. The desktop reaches it through <code>adb forward</code>.</p>
+            <div class="row wrap">
+              <button id="btnAgentSetup" class="btn primary">Install &amp; set up agent</button>
+              <button id="btnAgentOpen" class="btn">Open on phone</button>
+              <button id="btnAgentRefresh" class="btn ghost">Refresh status</button>
+            </div>
+            <pre id="agentOut" class="readout-mini hidden"></pre>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h3>Screen</h3></div>
+            <div class="row wrap">
+              <button id="btnScreenshot" class="btn">Screenshot → PC…</button>
+              <button class="btn" data-key="power">Lock / wake</button>
+              <button class="btn" data-key="wakeup">Wake</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h3>Power</h3></div>
+            <div class="row wrap">
+              <button class="btn" data-reboot="normal">Reboot</button>
+              <button class="btn" data-reboot="recovery">Reboot → Recovery</button>
+              <button class="btn" data-reboot="bootloader">Reboot → Bootloader</button>
+            </div>
+            <p class="muted small">Recovery / bootloader exit changes USB mode; reconnect after.</p>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h3>Media &amp; volume keys</h3></div>
+            <div class="row wrap">
+              <button class="btn" data-key="volumeup">Volume +</button>
+              <button class="btn" data-key="volumedown">Volume −</button>
+              <button class="btn" data-key="mute">Mute</button>
+              <button class="btn" data-key="playpause">Play / Pause</button>
+              <button class="btn" data-key="next">Next</button>
+              <button class="btn" data-key="previous">Previous</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h3>How control works</h3></div>
+            <p class="muted small">Everything runs through standard ADB: <code>input</code>, <code>wm</code>, <code>pm</code>, <code>am</code>, <code>cmd</code>, <code>dumpsys</code>, <code>screencap</code>. No root needed for USB / Wi-Fi use. The Companion Agent adds what shell cannot read (real location, notification content).</p>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <footer class="statusline">
+      <span class="st-item"><i class="dot" id="stDot"></i><span id="stText">standby</span></span>
+      <span class="sep">│</span>
+      <span class="st-item" id="stAgent">agent offline</span>
+      <span class="sep">│</span>
+      <span class="st-item" id="stFg">foreground —</span>
+      <span class="spacer"></span>
+      <span class="st-item" id="stSync">last sync —</span>
+      <span class="sep">│</span>
+      <span class="st-item muted">Ctrl+K commands · 1–7 sections</span>
+      <span class="cursor">▌</span>
+    </footer>
+  </main>
+</div>
+
+<!-- ========================= COMMAND PALETTE ========================= -->
+<div id="palette" class="palette hidden" role="dialog" aria-label="Command palette">
+  <div class="palette-box">
+    <div class="palette-input-row">
+      <span class="prompt">❯</span>
+      <input id="paletteInput" placeholder="Run a command…  (↑↓ to move, Enter to run)" spellcheck="false" autocomplete="off" />
+      <span class="kbd">Esc</span>
+    </div>
+    <div id="paletteList" class="palette-list"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"><i class="toast-ic"></i><span id="toastMsg"></span><i class="toast-bar"></i></div>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,1271 @@
+'use strict';
+
+/* global ac */
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const TABS = ['mirror', 'track', 'apps', 'files', 'notifications', 'shell', 'tools'];
+
+const state = {
+  info: null, devices: [], current: null, devicesSig: '',
+  activeTab: 'mirror', mirroring: false, mirrorStarting: false,
+  frameCount: 0, lastFps: 0, fpsHistory: [], trackTimer: null,
+  filesDir: '/sdcard', apps: [], shellHistory: [], shellHistIdx: -1,
+  trackData: null, prevTraffic: null,
+  agentOnline: false, agentInfo: null, lastSync: '',
+  logcatLive: false, logcatRaw: [],
+  paletteOpen: false, paletteFiltered: [], paletteIdx: 0,
+};
+
+// ---------------------------------------------------------------- helpers ---
+
+let toastTimer = null;
+function toast(msg, type = '') {
+  const t = $('#toast');
+  const bar = $('.toast-bar', t);
+  t.className = 'toast';
+  $('#toastMsg').textContent = String(msg ?? '').slice(0, 600);
+  if (bar) { bar.style.animation = 'none'; void bar.offsetWidth; bar.style.animation = ''; }
+  void t.offsetWidth;
+  t.className = `toast ${type}`;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.classList.add('hidden'); }, 4200);
+}
+
+function errMsg(e) {
+  if (!e) return 'Unknown error';
+  const s = String(e.message || e);
+  return s.replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '');
+}
+
+function nowHMS() { return new Date().toLocaleTimeString([], { hour12: false }); }
+
+function fmtBytes(n) {
+  if (n == null || Number.isNaN(Number(n))) return '—';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let v = Number(n), i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+}
+
+function fmtUptime(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+}
+
+function fmtTime(ts) {
+  if (!ts) return '';
+  return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function askText(title, placeholder, value = '') {
+  return new Promise((resolve) => {
+    const ov = document.createElement('div');
+    ov.className = 'modal-overlay';
+    ov.innerHTML = `<div class="modal">
+      <h3>${esc(title)}</h3>
+      <input id="mInput" placeholder="${esc(placeholder)}" value="${esc(value)}" spellcheck="false" />
+      <div class="modal-actions"><button id="mCancel">Cancel</button><button id="mOk" class="primary">OK</button></div>
+    </div>`;
+    document.body.appendChild(ov);
+    const inp = $('#mInput', ov);
+    inp.focus(); inp.select();
+    const done = (v) => { ov.remove(); resolve(v); };
+    $('#mOk', ov).onclick = () => done(inp.value);
+    $('#mCancel', ov).onclick = () => done(null);
+    ov.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') done(inp.value);
+      if (e.key === 'Escape') done(null);
+    });
+    ov.addEventListener('mousedown', (e) => { if (e.target === ov) done(null); });
+  });
+}
+
+function needDevice() {
+  if (!state.current) { toast('No device selected. Connect a device first.', 'error'); return false; }
+  return true;
+}
+
+function currentDevice() { return state.devices.find((d) => d.serial === state.current) || null; }
+
+function transportOf(d) {
+  if (!d) return '—';
+  const s = d.serial || '';
+  if (d.kind === 'network' || s.includes(':') || /_adb-tls-/.test(s)) return 'wifi';
+  if (d.kind === 'emulator' || s.startsWith('emulator-')) return 'emulator';
+  return 'usb';
+}
+
+// --------------------------------------------------------------- chrome ---
+
+function renderChrome() {
+  const d = currentDevice();
+  const kind = d ? transportOf(d) : '—';
+  const ag = state.agentOnline ? 'online' : 'offline';
+  const set = (id, text) => { const el = $('#' + id); if (el) el.textContent = text; };
+  $('#chipLed')?.classList.toggle('on', !!d);
+  $('#devLed')?.classList.toggle('on', !!d);
+  set('sideLink', d ? `${kind} adb` : 'offline');
+  set('sideAgent', ag);
+  set('topAgent', ag);
+  set('topLink', kind);
+  set('topMirror', state.mirroring ? 'live' : 'idle');
+  set('stAgent', `agent ${ag}`);
+  set('sideDevice', d ? `${d.model || d.serial}` : (state.devices.length ? `${state.devices.length} device(s) unavailable` : 'No device linked'));
+  const fg = state.trackData?.foreground?.package;
+  set('stFg', `foreground ${fg || '—'}`);
+  set('stSync', state.lastSync ? `last sync ${state.lastSync}` : 'last sync —');
+  let t = 'standby';
+  if (d) t = state.mirroring ? `mirroring · ${d.model || d.serial}` : `${state.activeTab} · ${d.model || d.serial}`;
+  set('stText', t);
+  $('#stDot')?.classList.toggle('on', !!d);
+}
+
+// -------------------------------------------------------- devices / topbar ---
+
+async function refreshDevices(silent = false) {
+  try {
+    const { devices, current } = await ac.devices.list();
+    const sig = JSON.stringify(devices.map((d) => [d.serial, d.state, d.model]));
+    const changed = sig !== state.devicesSig || current !== state.current;
+    state.devices = devices;
+    state.devicesSig = sig;
+    const prevCurrent = state.current;
+    state.current = current;
+    state.lastSync = nowHMS();
+    renderDeviceSelect();
+    renderChrome();
+    if (changed && !silent) await onDeviceChanged(prevCurrent !== current);
+    if (changed && silent && prevCurrent !== current) await onDeviceChanged(true);
+  } catch (e) {
+    if (!silent) toast(errMsg(e), 'error');
+  }
+}
+
+function renderDeviceSelect() {
+  const sel = $('#deviceSelect');
+  const usable = state.devices.filter((d) => d.state === 'device');
+  if (!usable.length) {
+    const others = state.devices.map((d) => `${d.serial} (${d.state})`).join(', ');
+    sel.innerHTML = `<option value="">— no usable device${others ? ` — ${esc(others)}` : ''} —</option>`;
+    return;
+  }
+  sel.innerHTML = usable.map((d) => {
+    const name = d.model || d.device || d.serial;
+    return `<option value="${esc(d.serial)}" ${d.serial === state.current ? 'selected' : ''}>${esc(name)} — ${transportOf(d).toUpperCase()} — ${esc(d.serial)}</option>`;
+  }).join('');
+}
+
+async function onDeviceChanged(isNewDevice) {
+  if (state.mirroring || state.mirrorStarting) await stopMirror();
+  stopLogcatLive();
+  state.prevTraffic = null;
+  if (state.paletteOpen) closePalette();
+  if (!state.current) { clearDeviceViews(); return; }
+  state.trackData = null;
+  renderChrome();
+  await refreshActiveTab();
+  refreshAgentStatus(true).catch(() => {});
+}
+
+function clearDeviceViews() {
+  state.agentOnline = false; state.agentInfo = null; state.trackData = null;
+  const img = $('#mirrorImg'); img.classList.remove('live'); img.removeAttribute('src');
+  $('#mirrorPlaceholder').style.display = '';
+  $('#hudLive')?.classList.remove('on');
+  $('#hudFps').textContent = '0 fps';
+  $('#trackGrid').innerHTML = '<div class="card c-empty"><div class="placeholder small">No device selected.</div></div>';
+  const rb = $('#readoutBody');
+  if (rb) rb.innerHTML = '<div class="ro-line"><span class="ro-k">sys</span><span class="ro-v muted">waiting for a device…</span></div>';
+  $('#appsTable tbody').innerHTML = '';
+  $('#appsCount').textContent = '';
+  $('#filesTable tbody').innerHTML = '';
+  $('#notifList').innerHTML = '';
+  $('#notifMeta').textContent = '';
+  const pill = $('#agentPill'); if (pill) { pill.className = 'badge off'; pill.textContent = 'no device'; }
+  const out = $('#agentOut'); if (out) out.classList.add('hidden');
+  stopTrackAuto();
+  renderChrome();
+}
+
+async function refreshActiveTab() {
+  const tab = state.activeTab;
+  try {
+    if (tab === 'mirror') { if (state.current && !state.mirroring) await startMirror(); }
+    else if (tab === 'track') { await refreshTrack(); startTrackAuto(); }
+    else if (tab === 'apps') await loadApps();
+    else if (tab === 'files') await loadFiles(state.filesDir);
+    else if (tab === 'notifications') await loadNotifs();
+    else if (tab === 'tools') await refreshAgentStatus();
+  } catch (e) { toast(errMsg(e), 'error'); }
+}
+
+// -------------------------------------------------------------------- tabs ---
+
+function switchTab(tab) {
+  if (!TABS.includes(tab) || tab === state.activeTab) return;
+  const prev = state.activeTab;
+  state.activeTab = tab;
+  $$('#nav button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  $$('.tab').forEach((s) => s.classList.toggle('active', s.id === `tab-${tab}`));
+  if (prev === 'mirror' && state.mirroring) stopMirror();
+  if (prev === 'shell') stopLogcatLive();
+  if (prev === 'track') stopTrackAuto();
+  if (tab === 'track') { refreshTrack().catch((e) => toast(errMsg(e), 'error')); startTrackAuto(); }
+  if (tab === 'mirror' && state.current && !state.mirroring) startMirror().catch((e) => toast(errMsg(e), 'error'));
+  if (tab === 'apps') loadApps().catch((e) => toast(errMsg(e), 'error'));
+  if (tab === 'files') loadFiles(state.filesDir).catch((e) => toast(errMsg(e), 'error'));
+  if (tab === 'notifications') loadNotifs().catch((e) => toast(errMsg(e), 'error'));
+  if (tab === 'tools') refreshAgentStatus();
+  renderChrome();
+}
+
+async function refreshAgentStatus(silent = false) {
+  const pill = $('#agentPill');
+  const out = $('#agentOut');
+  if (!state.current) {
+    state.agentOnline = false; state.agentInfo = null;
+    if (pill) { pill.className = 'badge off'; pill.textContent = 'no device'; }
+    renderChrome();
+    return;
+  }
+  try {
+    const r = await ac.agentApi.status();
+    state.agentOnline = !!(r && r.online);
+    state.agentInfo = r && r.online ? r.info : null;
+    if (pill && out) {
+      if (r.online && r.info) {
+        const i = r.info;
+        pill.className = 'badge on';
+        pill.textContent = `online · v${i.version}`;
+        out.textContent = [
+          `Agent on ${i.manufacturer} ${i.model} — Android ${i.android} (API ${i.sdk})`,
+          `Endpoint: http://${i.ip || 'device'}:${i.port}  →  forwarded to 127.0.0.1:18765`,
+          `Battery: ${i.battery}%   Location permission: ${i.locationPermission ? 'granted' : 'missing'}`,
+          `Notification access: ${i.notificationAccess ? 'connected' : 'not connected'}   Notifications captured: ${i.notificationCount}`,
+        ].join('\n');
+      } else {
+        pill.className = 'badge off';
+        pill.textContent = 'offline';
+        out.textContent = 'Agent not answering on port 8765.\nPress "Install & set up agent" (bundled APK) or "Open on phone", then Refresh status.';
+      }
+      out.classList.remove('hidden');
+    }
+  } catch (e) {
+    state.agentOnline = false;
+    if (pill) { pill.className = 'badge warn'; pill.textContent = 'error'; }
+    if (!silent) toast(errMsg(e), 'error');
+  }
+  renderChrome();
+}
+
+// ------------------------------------------------------------------ mirror ---
+
+let frameUnsub = null;
+function bindMirrorEvents() {
+  if (frameUnsub) frameUnsub();
+  frameUnsub = ac.onMirrorFrame((f) => {
+    const img = $('#mirrorImg');
+    img.src = f.dataUrl;
+    img.classList.add('live');
+    state.frameCount++;
+    $('#hudErr')?.classList.add('hidden');
+  });
+  ac.onMirrorStats((s) => {
+    state.lastFps = s.fps;
+    const fpsEl = $('#hudFps'); if (fpsEl) fpsEl.textContent = `${s.fps} fps`;
+    const resEl = $('#hudRes'); if (resEl) resEl.textContent = `${s.width}×${s.height}`;
+    state.fpsHistory.push(s.fps);
+    if (state.fpsHistory.length > 30) state.fpsHistory.shift();
+    drawFpsSpark();
+  });
+  ac.onMirrorError((m) => {
+    const el = $('#hudErr');
+    if (el) { el.textContent = String(m).slice(0, 80); el.classList.remove('hidden'); }
+  });
+}
+
+function drawFpsSpark() {
+  const cv = $('#fpsSpark'); if (!cv) return;
+  const ctx = cv.getContext('2d');
+  const w = cv.width, h = cv.height;
+  ctx.clearRect(0, 0, w, h);
+  ctx.strokeStyle = 'rgba(111,138,166,.28)';
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, h - 4.5); ctx.lineTo(w, h - 4.5); ctx.stroke();
+  const data = state.fpsHistory;
+  if (data.length < 2) return;
+  const max = Math.max(4, ...data);
+  const step = w / 30;
+  const offset = 30 - data.length;
+  const pts = data.map((v, i) => [(offset + i) * step, h - 5 - (v / max) * (h - 11)]);
+  const grad = ctx.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0, 'rgba(45,212,187,.34)');
+  grad.addColorStop(1, 'rgba(45,212,187,0)');
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0], h - 5);
+  for (const [x, y] of pts) ctx.lineTo(x, y);
+  ctx.lineTo(pts[pts.length - 1][0], h - 5);
+  ctx.closePath();
+  ctx.fillStyle = grad; ctx.fill();
+  ctx.beginPath();
+  pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+  ctx.strokeStyle = '#5eead4'; ctx.lineWidth = 1.6; ctx.lineJoin = 'round'; ctx.stroke();
+  const [lx, ly] = pts[pts.length - 1];
+  ctx.beginPath(); ctx.arc(lx, ly, 2.2, 0, Math.PI * 2); ctx.fillStyle = '#a7f3e4'; ctx.fill();
+}
+
+function applyAspect(size) {
+  const bezel = $('#phoneBezel');
+  if (bezel && size && size.width && size.height) bezel.style.setProperty('--ar', String(size.width / size.height));
+}
+
+async function applyQuality() {
+  const b = $('#qualitySeg button.on');
+  const q = Number(b ? b.dataset.q : 520);
+  await ac.mirror.setQuality({ maxWidth: q, intervalMs: q <= 400 ? 160 : q <= 560 ? 220 : 320 });
+}
+
+async function startMirror() {
+  if (!needDevice()) return;
+  if (state.mirroring || state.mirrorStarting) return;
+  state.mirrorStarting = true;
+  const st = $('#mirrorStatus'); if (st) st.textContent = 'starting…';
+  try {
+    const size = await ac.mirror.start();
+    state.mirroring = true;
+    applyAspect(size);
+    $('#hudRes').textContent = `${size.width}×${size.height}`;
+    $('#mirrorStatus').textContent = 'live';
+    $('#hudLive')?.classList.add('on');
+    $('#hudErr')?.classList.add('hidden');
+    const btn = $('#btnMirrorToggle');
+    btn.textContent = '■ Stop mirror';
+    btn.classList.remove('primary');
+    await applyQuality();
+  } catch (e) {
+    toast(errMsg(e), 'error');
+    if (st) st.textContent = 'failed';
+  } finally {
+    state.mirrorStarting = false;
+    renderChrome();
+  }
+}
+
+async function stopMirror() {
+  state.mirroring = false;
+  state.mirrorStarting = false;
+  state.fpsHistory = [];
+  try { await ac.mirror.stop(); } catch (_) {}
+  const img = $('#mirrorImg'); img.classList.remove('live'); img.removeAttribute('src');
+  $('#mirrorPlaceholder').style.display = '';
+  $('#hudLive')?.classList.remove('on');
+  const fps = $('#hudFps'); if (fps) fps.textContent = '0 fps';
+  $('#hudErr')?.classList.add('hidden');
+  const btn = $('#btnMirrorToggle');
+  if (btn) { btn.textContent = '▶ Start mirror'; btn.classList.add('primary'); }
+  const st = $('#mirrorStatus'); if (st) st.textContent = 'idle';
+  drawFpsSpark();
+  renderChrome();
+}
+
+function toggleStageFull(force) {
+  const layout = $('.mirror-layout'); if (!layout) return;
+  const on = force != null ? force : !layout.classList.contains('stage-full');
+  layout.classList.toggle('stage-full', on);
+  const btn = $('#btnMirrorFull');
+  if (btn) { btn.textContent = on ? '⤡' : '⤢'; btn.title = on ? 'Exit fullscreen stage (Esc)' : 'Fullscreen stage'; }
+  setTimeout(drawFpsSpark, 40);
+}
+
+function ripple(x, y, kind) {
+  const bezel = $('#phoneBezel'); if (!bezel) return;
+  const el = document.createElement('span');
+  el.className = `tap-ripple ${kind || 'tap'}`;
+  el.style.left = `${(x * 100).toFixed(2)}%`;
+  el.style.top = `${(y * 100).toFixed(2)}%`;
+  bezel.appendChild(el);
+  setTimeout(() => el.remove(), 520);
+}
+
+function bindMirrorInteraction() {
+  const img = $('#mirrorImg');
+  let drag = null;
+  const norm = (e) => {
+    const r = img.getBoundingClientRect();
+    return {
+      x: Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)),
+      y: Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)),
+    };
+  };
+  img.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    img.setPointerCapture(e.pointerId);
+    drag = { start: norm(e), t0: Date.now(), moved: false };
+    e.preventDefault();
+  });
+  img.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const p = norm(e);
+    const r = img.getBoundingClientRect();
+    if (Math.hypot((p.x - drag.start.x) * r.width, (p.y - drag.start.y) * r.height) > 7) drag.moved = true;
+  });
+  img.addEventListener('pointerup', async (e) => {
+    if (!drag) return;
+    const d = drag; drag = null;
+    const p = norm(e);
+    try {
+      if (!d.moved) {
+        ripple(p.x, p.y, 'tap');
+        await ac.input.tap(p.x, p.y);
+      } else {
+        const dur = Math.max(80, Math.min(1500, Date.now() - d.t0));
+        ripple(d.start.x, d.start.y, 'swipe');
+        await ac.input.swipe(d.start.x, d.start.y, p.x, p.y, dur);
+      }
+    } catch (err) { toast(errMsg(err), 'error'); }
+  });
+  img.addEventListener('pointercancel', () => { drag = null; });
+  img.addEventListener('contextmenu', (e) => e.preventDefault());
+  img.addEventListener('dragstart', (e) => e.preventDefault());
+}
+
+function bindMirrorControls() {
+  $('#btnMirrorToggle').addEventListener('click', () => {
+    if (state.mirroring) stopMirror();
+    else startMirror();
+  });
+  $('#btnMirrorFull').addEventListener('click', () => toggleStageFull());
+  $('#qualitySeg').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-q]'); if (!b) return;
+    $$('#qualitySeg button').forEach((x) => x.classList.toggle('on', x === b));
+    applyQuality().catch(() => {});
+  });
+
+  const sendText = async () => {
+    const inp = $('#textInput');
+    const t = inp.value;
+    if (!t) return;
+    if (!needDevice()) return;
+    try {
+      await ac.input.text(t);
+      inp.value = '';
+      inp.focus();
+    } catch (e) { toast(errMsg(e), 'error'); }
+  };
+  $('#btnSendText').addEventListener('click', sendText);
+  $('#textInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') sendText(); });
+
+  $$('[data-quick]').forEach((b) => b.addEventListener('click', async () => {
+    if (!needDevice()) return;
+    const q = b.dataset.quick;
+    try {
+      if (q === 'url') {
+        const url = await askText('Open URL on device', 'https://example.com');
+        if (!url) return;
+        const safe = /^[a-z][a-z0-9+.-]*:\/\//i.test(url.trim()) ? url.trim() : `https://${url.trim()}`;
+        await ac.shell(`am start -a android.intent.action.VIEW -d '${safe.replace(/'/g, '')}'`);
+        toast('Opened on device', 'ok');
+      } else if (q === 'unlock') {
+        await ac.input.swipe(0.5, 0.85, 0.5, 0.25, 180);
+        await ac.input.key('menu');
+        toast('Unlock keys sent', 'ok');
+      } else if (q === 'screenshot') {
+        const r = await ac.tools.screenshot();
+        if (!r.canceled) toast(`Saved ${r.savedTo}`, 'ok');
+      }
+    } catch (e) { toast(errMsg(e), 'error'); }
+  }));
+}
+
+// ------------------------------------------------------------------ track ---
+
+const roLine = (k, v) => `<div class="ro-line"><span class="ro-k">${esc(k)}</span><span class="ro-v">${v}</span></div>`;
+
+async function refreshTrack() {
+  if (!state.current) { $('#trackGrid').innerHTML = '<div class="card c-empty"><div class="placeholder small">No device selected.</div></div>'; return; }
+  const s = await ac.track();
+  const net = s.network || {};
+  const now = { rx: net.rxBytes, tx: net.txBytes, t: s.ts };
+  if (state.prevTraffic && now.t > state.prevTraffic.t && now.rx != null && now.tx != null) {
+    const dt = (now.t - state.prevTraffic.t) / 1000;
+    net.trafficRate = {
+      rx: Math.max(0, (now.rx - state.prevTraffic.rx) / dt),
+      tx: Math.max(0, (now.tx - state.prevTraffic.tx) / dt),
+    };
+  }
+  state.prevTraffic = now;
+  state.trackData = s;
+  state.lastSync = nowHMS();
+  renderTrack(s);
+  renderChrome();
+}
+
+function batteryColor(pct) {
+  if (pct == null) return '';
+  if (pct <= 15) return 'low';
+  if (pct <= 35) return 'mid';
+  return '';
+}
+
+function parseSize(str) {
+  if (!str) return null;
+  const m = String(str).match(/([\d.]+)\s*([KMGTP]?)/i);
+  if (!m) return null;
+  const mult = { '': 1, K: 1024, M: 1024 ** 2, G: 1024 ** 3, T: 1024 ** 4, P: 1024 ** 5 }[m[2].toUpperCase()];
+  return Number(m[1]) * mult;
+}
+
+function renderTrack(s) {
+  const b = s.battery || {};
+  const net = s.network || {};
+  const fg = s.foreground || {};
+  const loc = s.location;
+  const mem = s.memory || {};
+  const dev = s.device || {};
+  const ag = s.agent || null;
+  const cards = [];
+
+  cards.push(`<div class="card">
+    <h3>Device</h3>
+    <div class="kv">
+      <div class="k">Model</div><div class="v">${esc(dev.model)} ${dev.manufacturer ? `(${esc(dev.manufacturer)})` : ''}</div>
+      <div class="k">Android</div><div class="v">${esc(dev.android)} (API ${esc(dev.sdk)})</div>
+      <div class="k">Serial</div><div class="v mono">${esc(dev.serial)}</div>
+      <div class="k">Uptime</div><div class="v">${fmtUptime(s.uptimeSeconds)}</div>
+      <div class="k">Screen</div><div class="v">${s.screen?.on ? '<span class="pill green">ON</span>' : '<span class="pill gray">OFF</span>'} ${esc(s.screen?.wakefulness || '')}</div>
+      <div class="k">Companion</div><div class="v">${ag ? `<span class="pill green">Agent online</span> <span class="muted small">notif. access ${ag.notificationAccess ? 'on' : 'off'}${ag.ip ? ` · ${esc(ag.ip)}:${ag.port}` : ''}</span>` : '<span class="pill gray">Agent offline</span> <span class="muted small">(adb-only mode)</span>'}</div>
+    </div>
+  </div>`);
+
+  cards.push(`<div class="card">
+    <h3>Battery</h3>
+    <div class="big-num">${b.level != null ? `${b.level}%` : '—'}</div>
+    <div class="meter ${batteryColor(b.level)}"><i style="width:${Math.max(0, Math.min(100, b.level || 0))}%"></i></div>
+    <div class="kv">
+      <div class="k">Status</div><div class="v">${esc(b.status)}${b.plugged ? ' · plugged' : ''}</div>
+      <div class="k">Health</div><div class="v">${esc(b.health)}</div>
+      <div class="k">Temperature</div><div class="v">${b.temperature != null ? `${b.temperature} °C` : '—'}</div>
+      <div class="k">Voltage</div><div class="v">${b.voltage != null ? `${b.voltage} mV` : '—'}</div>
+    </div>
+  </div>`);
+
+  cards.push(`<div class="card">
+    <h3>Foreground activity</h3>
+    ${fg.package ? `<div class="big-num" style="font-size:16px; word-break:break-all;">${esc(fg.package)}</div>
+      <div class="kv" style="margin-top:8px;"><div class="k">Activity</div><div class="v mono">${esc(fg.activity)}</div></div>`
+      : '<div class="muted small">No foreground activity reported (screen off or API restricted).</div>'}
+    <div class="kv" style="margin-top:8px;">
+      <div class="k">Screen state</div><div class="v">${s.screen?.on ? 'Awake / interactive' : 'Sleeping'}</div>
+    </div>
+  </div>`);
+
+  const route = net.defaultRoute ? `${net.defaultRoute.via} via ${net.defaultRoute.dev}` : '—';
+  const rate = net.trafficRate;
+  cards.push(`<div class="card">
+    <h3>Network</h3>
+    <div class="kv">
+      <div class="k">IP address</div><div class="v mono">${esc(net.ip || '—')}${net.interface ? ` <span class="muted">(${esc(net.interface)})</span>` : ''}</div>
+      <div class="k">Default route</div><div class="v mono">${esc(route)}</div>
+      <div class="k">Traffic</div><div class="v mono">↓ ${fmtBytes(net.rxBytes)} · ↑ ${fmtBytes(net.txBytes)}${rate ? ` <span class="pill blue">↓ ${fmtBytes(rate.rx)}/s · ↑ ${fmtBytes(rate.tx)}/s</span>` : ''}</div>
+      <div class="k">Mobile data</div><div class="v">${net.mobileData ? '<span class="pill green">ON</span>' : '<span class="pill gray">OFF</span>'}</div>
+      <div class="k">Airplane mode</div><div class="v">${net.airplane ? '<span class="pill amber">ON</span>' : '<span class="pill gray">OFF</span>'}</div>
+      <div class="k">Wi-Fi radio</div><div class="v">${net.wifiEnabled ? '<span class="pill green">Enabled</span>' : '<span class="pill gray">Disabled</span>'}</div>
+    </div>
+    ${(net.interfaces || []).length ? `<div class="mono muted small" style="margin-top:8px;">${net.interfaces.map((i) => `${esc(i.name)}: ${esc(i.ip)}/${i.prefix}`).join('<br>')}</div>` : ''}
+  </div>`);
+
+  const storageRows = (s.storage || []).map((d) => `
+    <div class="k">${esc(d.mount)}</div>
+    <div class="v">${fmtBytes(parseSize(d.used))} / ${fmtBytes(parseSize(d.size))} (${d.usePercent}%)
+      <div class="meter ${d.usePercent > 90 ? 'low' : ''}"><i style="width:${d.usePercent}%"></i></div>
+    </div>`).join('');
+  cards.push(`<div class="card">
+    <h3>Storage</h3>
+    ${storageRows ? `<div class="kv">${storageRows}</div>` : '<div class="muted small">—</div>'}
+  </div>`);
+
+  cards.push(`<div class="card">
+    <h3>Memory</h3>
+    <div class="big-num">${mem.total ? fmtBytes(mem.total - (mem.available ?? mem.free ?? 0)) : '—'}</div>
+    <div class="muted small">used of ${fmtBytes(mem.total)} · available ${fmtBytes(mem.available ?? mem.free)}</div>
+    <div class="meter"><i style="width:${mem.total ? Math.round(((mem.total - (mem.available ?? mem.free ?? 0)) / mem.total) * 100) : 0}%"></i></div>
+  </div>`);
+
+  const locSource = loc && /agent/i.test(loc.source || '');
+  const locBody = loc
+    ? `<div class="big-num" style="font-size:18px;">${loc.lat.toFixed(5)}, ${loc.lon.toFixed(5)}</div>
+       <div class="kv" style="margin-top:8px;">
+         ${loc.accuracy != null && loc.accuracy >= 0 ? `<div class="k">Accuracy</div><div class="v">±${Math.round(loc.accuracy)} m</div>` : ''}
+         ${loc.provider ? `<div class="k">Provider</div><div class="v">${esc(loc.provider)}${loc.ageMs != null ? ` · ${Math.round(loc.ageMs / 1000)}s ago` : ''}</div>` : ''}
+         <div class="k">Source</div><div class="v">${esc(loc.source)}</div>
+       </div>
+       <div class="row" style="margin-top:10px;">
+         <button class="small-btn" id="btnOpenLoc">Open in maps</button>
+       </div>`
+    : `<div class="muted small">${s.locationError === 'no_fix'
+        ? 'Agent online, waiting for a GPS/network fix. Make sure Location is on and try near a window.'
+        : 'No location yet. Install the Companion Agent and turn Location on for live GPS tracking.'}</div>`;
+
+  cards.push(`<div class="card">
+    <h3>Location ${locSource ? '<span class="pill green">live · agent</span>' : '<span class="pill gray">best effort</span>'}</h3>
+    ${locBody}
+  </div>`);
+
+  $('#trackGrid').innerHTML = cards.join('');
+
+  const locBtn = $('#btnOpenLoc');
+  if (locBtn) locBtn.addEventListener('click', () => {
+    window.open(`https://www.google.com/maps?q=${loc.lat},${loc.lon}`, '_blank');
+  });
+
+  // system readout
+  const dataStorage = (s.storage || []).find((d) => d.mount === '/data') || (s.storage || [])[0];
+  const ro = [];
+  ro.push(roLine('device', `<b>${esc(dev.manufacturer ? dev.manufacturer + ' ' : '')}${esc(dev.model)}</b> · Android ${esc(dev.android)} (API ${esc(dev.sdk)})`));
+  ro.push(roLine('serial', `${esc(dev.serial || '—')} · uptime <b>${fmtUptime(s.uptimeSeconds)}</b>`));
+  ro.push(roLine('power', `<b>${b.level != null ? b.level + '%' : '—'}</b> · ${esc(b.status)}${b.temperature != null ? ' · ' + b.temperature + ' °C' : ''} · health ${esc(b.health)}`));
+  ro.push(roLine('screen', `${s.screen?.on ? '<b>ON</b>' : 'OFF'} ${esc(s.screen?.wakefulness || '')} · fg ${fg.package ? `<b>${esc(fg.package)}</b>` : '—'}`));
+  ro.push(roLine('net', `${esc(net.interface || '—')} <b>${esc(net.ip || '—')}</b> · ↓ ${fmtBytes(net.rxBytes)} ↑ ${fmtBytes(net.txBytes)}${rate ? ` · ↓ ${fmtBytes(rate.rx)}/s ↑ ${fmtBytes(rate.tx)}/s` : ''}`));
+  ro.push(roLine('agent', ag ? `<b>online</b> v${ag.version} · GPS ${loc ? `<b>${loc.lat.toFixed(5)}, ${loc.lon.toFixed(5)}</b> ±${Math.round(loc.accuracy || 0)}m` : esc(s.locationError || 'no fix')} · notif ${ag.notificationCount}` : 'offline · adb-only mode'));
+  ro.push(roLine('storage', dataStorage ? `${esc(dataStorage.mount)} <b>${esc(dataStorage.used)}</b> / ${esc(dataStorage.size)} (${dataStorage.usePercent}%)` : '—'));
+  ro.push(roLine('memory', mem.total ? `<b>${fmtBytes(mem.total - (mem.available ?? mem.free ?? 0))}</b> used / ${fmtBytes(mem.total)} · ${fmtBytes(mem.available ?? mem.free)} free` : '—'));
+  $('#readoutBody').innerHTML = ro.join('');
+  $('#readoutSync').textContent = `synced ${nowHMS()} · uptime ${fmtUptime(s.uptimeSeconds)}`;
+}
+
+function startTrackAuto() {
+  stopTrackAuto();
+  if (!$('#trackAuto').checked) return;
+  state.trackTimer = setInterval(() => {
+    if (state.activeTab === 'track' && state.current) refreshTrack().catch(() => {});
+  }, 3000);
+}
+function stopTrackAuto() {
+  if (state.trackTimer) { clearInterval(state.trackTimer); state.trackTimer = null; }
+}
+
+// ------------------------------------------------------------------- apps ---
+
+async function loadApps() {
+  if (!state.current) { $('#appsTable tbody').innerHTML = ''; $('#appsCount').textContent = ''; return; }
+  const tbody = $('#appsTable tbody');
+  tbody.innerHTML = '<tr><td colspan="3" class="muted">Loading package list…</td></tr>';
+  state.apps = await ac.apps.list();
+  $('#appsCount').textContent = `(${state.apps.length})`;
+  renderApps();
+}
+
+function renderApps() {
+  const tbody = $('#appsTable tbody');
+  const q = $('#appsSearch').value.trim().toLowerCase();
+  const rows = state.apps.filter((a) => !q || a.package.toLowerCase().includes(q));
+  if (!rows.length) {
+    tbody.innerHTML = `<tr><td colspan="3" class="muted">${state.apps.length ? 'No packages match the filter.' : 'No third-party packages installed.'}</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = rows.map((a) => `
+    <tr>
+      <td><span class="mono">${esc(a.package)}</span></td>
+      <td>
+        ${a.running ? '<span class="pill green">running</span>' : '<span class="pill gray">idle</span>'}
+        ${a.enabled ? '<span class="pill blue">enabled</span>' : '<span class="pill amber">disabled</span>'}
+      </td>
+      <td class="actions">
+        <button class="small-btn" data-app="launch" data-pkg="${esc(a.package)}">Launch</button>
+        <button class="small-btn" data-app="stop" data-pkg="${esc(a.package)}">Stop</button>
+        <button class="small-btn" data-app="details" data-pkg="${esc(a.package)}">Details</button>
+        <button class="small-btn" data-app="clear" data-pkg="${esc(a.package)}">Clear data</button>
+        <button class="small-btn danger" data-app="uninstall" data-pkg="${esc(a.package)}">Uninstall</button>
+      </td>
+    </tr>`).join('');
+}
+
+function bindApps() {
+  $('#btnAppsRefresh').addEventListener('click', () => loadApps().catch((e) => toast(errMsg(e), 'error')));
+  $('#appsSearch').addEventListener('input', renderApps);
+
+  $('#btnAppsInstall').addEventListener('click', async () => {
+    if (!needDevice()) return;
+    try {
+      const r = await ac.apps.install();
+      if (r.canceled) return;
+      const outEl = $('#appsOutput');
+      outEl.textContent = r.output || '(no output)';
+      outEl.classList.remove('hidden');
+      toast(r.code === 0 ? 'APK installed' : 'Install failed — see output', r.code === 0 ? 'ok' : 'error');
+      await loadApps();
+    } catch (e) { toast(errMsg(e), 'error'); }
+  });
+
+  $('#appsTable tbody').addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-app]');
+    if (!btn) return;
+    if (!needDevice()) return;
+    const { app, pkg } = btn.dataset;
+    const outEl = $('#appsOutput');
+    try {
+      if (app === 'launch') {
+        const out = await ac.apps.launch(pkg);
+        toast(/Events injected: 1/.test(out) ? `Launched ${pkg}` : `Launch sent: ${out.trim().split('\n')[0]}`, 'ok');
+      } else if (app === 'stop') {
+        await ac.apps.forceStop(pkg);
+        toast(`Force-stopped ${pkg}`, 'ok');
+      } else if (app === 'details') {
+        const out = await ac.apps.details(pkg);
+        outEl.textContent = out.trim() || '(no details)';
+        outEl.classList.remove('hidden');
+      } else if (app === 'clear') {
+        if (!confirm(`Clear all app data for ${pkg}?`)) return;
+        const out = await ac.apps.clear(pkg);
+        toast(out.trim(), /Success/.test(out) ? 'ok' : 'error');
+      } else if (app === 'uninstall') {
+        if (!confirm(`Uninstall ${pkg} from the device?`)) return;
+        const r = await ac.apps.uninstall(pkg);
+        toast(r.code === 0 ? `Uninstalled ${pkg}` : r.output.trim(), r.code === 0 ? 'ok' : 'error');
+        await loadApps();
+      }
+    } catch (err) { toast(errMsg(err), 'error'); }
+  });
+}
+
+// ------------------------------------------------------------------ files ---
+
+function joinRemote(dir, name) {
+  if (name.startsWith('/')) return name;
+  return `${dir.replace(/\/+$/, '')}/${name}`.replace(/\/+/g, '/');
+}
+function parentRemote(dir) {
+  const clean = dir.replace(/\/+$/, '');
+  const i = clean.lastIndexOf('/');
+  if (i <= 0) return '/';
+  return clean.slice(0, i);
+}
+
+async function loadFiles(dir) {
+  if (!state.current) { $('#filesTable tbody').innerHTML = ''; return; }
+  state.filesDir = dir || '/sdcard';
+  $('#filesPath').value = state.filesDir;
+  const tbody = $('#filesTable tbody');
+  tbody.innerHTML = '<tr><td colspan="4" class="muted">Loading…</td></tr>';
+  const entries = await ac.files.list(state.filesDir);
+  if (!entries.length) {
+    tbody.innerHTML = '<tr><td colspan="4" class="muted">Empty folder (or permission denied).</td></tr>';
+    return;
+  }
+  tbody.innerHTML = entries.map((e) => {
+    const full = joinRemote(state.filesDir, e.name);
+    const glyph = e.type === 'dir' ? '▸' : e.type === 'link' ? '⤳' : '•';
+    return `<tr>
+      <td><span class="file-name ${e.type === 'dir' ? 'dir' : ''}" data-dir="${e.type === 'dir' ? esc(full) : ''}" title="${esc(e.perms || '')} ${esc(e.owner || '')}"><i class="file-ic">${glyph}</i><span>${esc(e.name)}</span></span></td>
+      <td class="mono">${e.type === 'dir' ? '—' : fmtBytes(e.size)}</td>
+      <td class="mono small muted">${esc(e.date || '')}</td>
+      <td class="actions">
+        ${e.type === 'dir' ? '' : `<button class="small-btn" data-file="pull" data-path="${esc(full)}">Pull</button>`}
+        <button class="small-btn danger" data-file="delete" data-path="${esc(full)}">Delete</button>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+function bindFiles() {
+  const run = (p) => loadFiles(p).catch((e) => toast(errMsg(e), 'error'));
+  $('#btnFilesRefresh').addEventListener('click', () => run(state.filesDir));
+  $('#btnFilesGo').addEventListener('click', () => run($('#filesPath').value.trim() || '/sdcard'));
+  $('#filesPath').addEventListener('keydown', (e) => { if (e.key === 'Enter') run($('#filesPath').value.trim() || '/sdcard'); });
+  $('#btnFilesUp').addEventListener('click', () => run(parentRemote(state.filesDir)));
+
+  $('#btnFilesMkdir').addEventListener('click', async () => {
+    if (!needDevice()) return;
+    const name = await askText('New folder name', 'folder-name');
+    if (!name || !name.trim()) return;
+    try {
+      await ac.files.mkdir(joinRemote(state.filesDir, name.trim()));
+      toast(`Created ${name.trim()}`, 'ok');
+      await loadFiles(state.filesDir);
+    } catch (e) { toast(errMsg(e), 'error'); }
+  });
+
+  $('#btnFilesPush').addEventListener('click', async () => {
+    if (!needDevice()) return;
+    try {
+      const r = await ac.files.push(state.filesDir);
+      if (r.canceled) return;
+      const out = $('#filesOutput');
+      out.textContent = r.results.map((x) => `→ ${x.target}\n${x.output || ''}`).join('\n');
+      out.classList.remove('hidden');
+      const failed = r.results.some((x) => x.code !== 0);
+      toast(failed ? 'Some files failed to push' : `Pushed ${r.results.length} file(s)`, failed ? 'error' : 'ok');
+      await loadFiles(state.filesDir);
+    } catch (e) { toast(errMsg(e), 'error'); }
+  });
+
+  $('#filesTable tbody').addEventListener('click', async (e) => {
+    const dirEl = e.target.closest('[data-dir]');
+    if (dirEl && dirEl.dataset.dir) { run(dirEl.dataset.dir); return; }
+    const btn = e.target.closest('button[data-file]');
+    if (!btn) return;
+    if (!needDevice()) return;
+    const { file, path } = btn.dataset;
+    try {
+      if (file === 'pull') {
+        const r = await ac.files.pull(path);
+        if (!r.canceled) toast(r.code === 0 ? `Saved to ${r.savedTo}` : r.output.trim(), r.code === 0 ? 'ok' : 'error');
+      } else if (file === 'delete') {
+        const r = await ac.files.delete(path);
+        if (!r.canceled) { toast('Deleted', 'ok'); await loadFiles(state.filesDir); }
+      }
+    } catch (err) { toast(errMsg(err), 'error'); }
+  });
+}
+
+// ----------------------------------------------------------- notifications ---
+
+async function loadNotifs() {
+  if (!state.current) { $('#notifList').innerHTML = ''; return; }
+  const el = $('#notifList');
+  const meta = $('#notifMeta');
+  el.innerHTML = '<div class="placeholder small">Reading notifications…</div>';
+  const res = await ac.notifications();
+  const items = Array.isArray(res) ? res : (res.items || []);
+  const source = Array.isArray(res) ? 'dumpsys' : res.source;
+  meta.textContent = `${items.length} captured · via ${source === 'agent' ? 'Companion Agent' : 'dumpsys'}`;
+  const srcNote = source === 'agent'
+    ? '<div class="muted small" style="margin-bottom:2px;">Live via Companion Agent (notification listener) — auto-captured on device.</div>'
+    : '<div class="muted small" style="margin-bottom:2px;">Via dumpsys — may be redacted on Android 12+. Install the Companion Agent for full content.</div>';
+  if (!items.length) {
+    el.innerHTML = srcNote + '<div class="placeholder small">No notifications returned.</div>';
+    return;
+  }
+  el.innerHTML = srcNote + items.slice().sort((a, b) => (b.when || 0) - (a.when || 0)).map((n, i) => `
+    <div class="notif" style="animation-delay:${Math.min(i, 12) * 18}ms">
+      <div class="notif-head">
+        <span class="pill blue">${esc(n.package)}</span>
+        <span class="notif-time">${fmtTime(n.when)}</span>
+      </div>
+      ${n.title ? `<div class="notif-title">${esc(n.title)}</div>` : ''}
+      ${n.text ? `<div class="notif-text">${esc(n.text)}</div>` : ''}
+    </div>`).join('');
+}
+
+// ------------------------------------------------------------------ shell ---
+
+let logFlushTimer = null;
+
+function flushLogcat() {
+  if (!state.logcatLive || !state.logcatRaw.length) return;
+  const out = $('#logcatOut'); if (!out) return;
+  const filter = ($('#logFilter')?.value || '').trim().toLowerCase();
+  const lines = filter ? state.logcatRaw.filter((l) => l.toLowerCase().includes(filter)) : state.logcatRaw;
+  out.textContent = lines.join('\n');
+  out.scrollTop = out.scrollHeight;
+}
+
+function startLogcatLive() {
+  if (!needDevice()) return;
+  if (state.logcatLive) return;
+  state.logcatLive = true;
+  state.logcatRaw = [];
+  const btn = $('#btnLogcatLive');
+  if (btn) { btn.textContent = '■ STOP'; btn.classList.add('on'); }
+  const out = $('#logcatOut');
+  if (out) out.textContent = '● streaming logcat (`adb logcat -T 60`)…';
+  ac.logcatStart().catch((e) => { stopLogcatLive(); toast(errMsg(e), 'error'); });
+  if (logFlushTimer) clearInterval(logFlushTimer);
+  logFlushTimer = setInterval(flushLogcat, 250);
+}
+
+function stopLogcatLive() {
+  if (logFlushTimer) { clearInterval(logFlushTimer); logFlushTimer = null; }
+  if (!state.logcatLive) return;
+  state.logcatLive = false;
+  const btn = $('#btnLogcatLive');
+  if (btn) { btn.textContent = '● LIVE'; btn.classList.remove('on'); }
+  ac.logcatStop().catch(() => {});
+}
+
+function bindShell() {
+  const log = $('#shellLog');
+  const inp = $('#shellInput');
+
+  const appendCmd = (cmd) => {
+    const d = document.createElement('div');
+    d.className = 'cmd';
+    d.textContent = `$ ${cmd}`;
+    log.appendChild(d);
+  };
+  const appendOut = (text, cls = '') => {
+    const d = document.createElement('div');
+    if (cls) d.className = cls;
+    d.textContent = text;
+    log.appendChild(d);
+    log.scrollTop = log.scrollHeight;
+  };
+
+  appendOut('ADB shell ready. Each command runs as `adb shell <command>` on the selected device.', 'dim');
+
+  const runCmd = async (cmd) => {
+    const c = cmd.trim();
+    if (!c) return;
+    if (!needDevice()) return;
+    state.shellHistory.push(c);
+    state.shellHistIdx = state.shellHistory.length;
+    appendCmd(c);
+    try {
+      const out = await ac.shell(c);
+      appendOut(out && out.length ? out.replace(/\s+$/, '') : '(no output)');
+    } catch (e) {
+      appendOut(errMsg(e), 'err');
+    }
+  };
+
+  $('#btnShellRun').addEventListener('click', () => { const v = inp.value; inp.value = ''; runCmd(v); });
+  inp.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { const v = inp.value; inp.value = ''; runCmd(v); }
+    else if (e.key === 'ArrowUp') {
+      if (state.shellHistIdx > 0) { state.shellHistIdx--; inp.value = state.shellHistory[state.shellHistIdx] || ''; }
+      e.preventDefault();
+    } else if (e.key === 'ArrowDown') {
+      if (state.shellHistIdx < state.shellHistory.length - 1) { state.shellHistIdx++; inp.value = state.shellHistory[state.shellHistIdx] || ''; }
+      else { state.shellHistIdx = state.shellHistory.length; inp.value = ''; }
+      e.preventDefault();
+    }
+  });
+  $('#btnShellClear').addEventListener('click', () => { log.innerHTML = ''; });
+
+  ac.onLogcatLine((line) => {
+    if (!state.logcatLive) return;
+    state.logcatRaw.push(line);
+    if (state.logcatRaw.length > 800) state.logcatRaw.splice(0, state.logcatRaw.length - 800);
+  });
+  ac.onLogcatExit((code) => {
+    if (!state.logcatLive) return;
+    state.logcatRaw.push(`[stream ended · code ${code}]`);
+    flushLogcat();
+    stopLogcatLive();
+  });
+
+  $('#btnLogcatLive').addEventListener('click', () => {
+    if (state.logcatLive) stopLogcatLive();
+    else startLogcatLive();
+  });
+  $('#btnLogcatDump').addEventListener('click', async () => {
+    if (!needDevice()) return;
+    stopLogcatLive();
+    const out = $('#logcatOut');
+    out.textContent = 'Dumping logcat…';
+    try {
+      const text = await ac.logcat(Number($('#logLines').value), $('#logFilter').value);
+      out.textContent = text.trim() || '(empty)';
+      out.scrollTop = out.scrollHeight;
+    } catch (e) { out.textContent = errMsg(e); }
+  });
+  $('#logFilter').addEventListener('input', () => { if (state.logcatLive) flushLogcat(); });
+  $('#btnLogcatClear').addEventListener('click', () => {
+    state.logcatRaw = [];
+    $('#logcatOut').textContent = '';
+  });
+}
+
+// ------------------------------------------------------------------ tools ---
+
+function bindTools() {
+  const agentOut = $('#agentOut');
+  $('#btnAgentRefresh').addEventListener('click', () => refreshAgentStatus());
+  $('#btnAgentOpen').addEventListener('click', async () => {
+    if (!needDevice()) return;
+    try { await ac.agentApi.launch(); toast('Opened Commander Agent on the phone', 'ok'); }
+    catch (e) { toast(errMsg(e), 'error'); }
+  });
+  $('#btnAgentSetup').addEventListener('click', async () => {
+    if (!needDevice()) return;
+    const btn = $('#btnAgentSetup');
+    btn.disabled = true;
+    const label = btn.textContent;
+    btn.textContent = 'Setting up…';
+    try {
+      const r = await ac.agentApi.setup();
+      if (r.canceled) return;
+      agentOut.textContent = (r.log || []).join('\n');
+      agentOut.classList.remove('hidden');
+      toast(r.ok ? 'Agent installed, permissions granted, started' : 'Agent setup finished with warnings — see log', r.ok ? 'ok' : 'error');
+      await refreshAgentStatus();
+      if (state.activeTab === 'track') refreshTrack().catch(() => {});
+    } catch (e) { toast(errMsg(e), 'error'); }
+    finally { btn.disabled = false; btn.textContent = label; }
+  });
+
+  $('#btnScreenshot').addEventListener('click', async () => {
+    if (!needDevice()) return;
+    try {
+      const r = await ac.tools.screenshot();
+      if (!r.canceled) toast(`Screenshot saved: ${r.savedTo}`, 'ok');
+    } catch (e) { toast(errMsg(e), 'error'); }
+  });
+
+  $$('[data-reboot]').forEach((b) => b.addEventListener('click', async () => {
+    if (!needDevice()) return;
+    try {
+      const r = await ac.tools.reboot(b.dataset.reboot);
+      if (!r.canceled) toast(`Reboot (${b.dataset.reboot}) sent`);
+    } catch (e) { toast(errMsg(e), 'error'); }
+  }));
+
+  document.addEventListener('click', async (e) => {
+    const kb = e.target.closest('[data-key]');
+    if (!kb) return;
+    if (!needDevice()) return;
+    try { await ac.input.key(kb.dataset.key); }
+    catch (err) { toast(errMsg(err), 'error'); }
+  });
+}
+
+// ------------------------------------------------------------------ connect ---
+
+function bindConnect() {
+  $('#toggleConnect').addEventListener('click', () => {
+    const panel = $('#connectPanel');
+    const open = !panel.classList.contains('hidden');
+    panel.classList.toggle('hidden', open);
+    $('#toggleConnect').textContent = open ? '＋ Link device' : '✕ Close';
+  });
+
+  $('#btnNetConnect').addEventListener('click', async () => {
+    try {
+      const r = await ac.devices.connect($('#netAddr').value);
+      const text = (r.stdout + r.stderr).trim();
+      toast(text || 'Connect sent', /connected/.test(r.stdout) ? 'ok' : '');
+      await refreshDevices();
+    } catch (e) { toast(errMsg(e), 'error'); }
+  });
+
+  $('#btnNetDisconnect').addEventListener('click', async () => {
+    try {
+      const r = await ac.devices.disconnect($('#netAddr').value);
+      toast((r.stdout + r.stderr).trim() || 'Disconnect sent');
+      await refreshDevices();
+    } catch (e) { toast(errMsg(e), 'error'); }
+  });
+
+  $('#btnEnableWifi').addEventListener('click', async () => {
+    if (!needDevice()) return;
+    try {
+      const r = await ac.devices.enableWifi();
+      toast(`Wi-Fi ADB enabled at ${r.ip}:${r.port} — now unplug USB if you like`, 'ok');
+      await refreshDevices();
+    } catch (e) { toast(errMsg(e), 'error'); }
+  });
+
+  $('#btnUseUsb').addEventListener('click', async () => {
+    if (!needDevice()) return;
+    try { await ac.devices.useUsb(); toast('Switched back to USB mode', 'ok'); await refreshDevices(); }
+    catch (e) { toast(errMsg(e), 'error'); }
+  });
+
+  $('#btnPair').addEventListener('click', async () => {
+    try {
+      const r = await ac.devices.pair($('#pairAddr').value, $('#pairCode').value);
+      const text = (r.stdout + r.stderr).trim();
+      $('#pairStatus').textContent = text || (r.code === 0 ? 'Paired.' : 'Pairing failed.');
+      toast(/Successfully paired/i.test(text) ? 'Paired — now connect using the Wireless debugging IP:port' : (text || 'Pairing failed'), /Successfully paired/i.test(text) ? 'ok' : '');
+      await refreshDevices();
+    } catch (e) { toast(errMsg(e), 'error'); $('#pairStatus').textContent = errMsg(e); }
+  });
+}
+
+// ------------------------------------------------------------------ palette ---
+
+function paletteActions() {
+  const none = () => needDevice();
+  return [
+    { group: 'Navigate', ic: '◈', label: 'Mirror & Control', hint: '1', run: () => switchTab('mirror') },
+    { group: 'Navigate', ic: '◎', label: 'Tracking', hint: '2', run: () => switchTab('track') },
+    { group: 'Navigate', ic: '▦', label: 'Installed apps', hint: '3', run: () => switchTab('apps') },
+    { group: 'Navigate', ic: '▤', label: 'Files', hint: '4', run: () => switchTab('files') },
+    { group: 'Navigate', ic: '◉', label: 'Notifications', hint: '5', run: () => switchTab('notifications') },
+    { group: 'Navigate', ic: '›_', label: 'Shell & Logcat', hint: '6', run: () => switchTab('shell') },
+    { group: 'Navigate', ic: '⚙', label: 'Tools & Companion Agent', hint: '7', run: () => switchTab('tools') },
+    { group: 'Device', ic: '↻', label: 'Refresh devices', run: () => refreshDevices() },
+    { group: 'Device', ic: '＋', label: 'Show / hide link device panel', run: () => $('#toggleConnect').click() },
+    { group: 'Device', ic: '◎', label: 'Refresh tracking snapshot', run: () => refreshTrack() },
+    { group: 'Device', ic: '◆', label: 'Open Companion Agent on phone', run: () => { switchTab('tools'); $('#btnAgentOpen').click(); } },
+    { group: 'Device', ic: '⬇', label: 'Install & set up Companion Agent', run: () => { switchTab('tools'); $('#btnAgentSetup').click(); } },
+    { group: 'Mirror', ic: state.mirroring ? '■' : '▶', label: state.mirroring ? 'Stop mirror' : 'Start mirror', run: () => (state.mirroring ? stopMirror() : (switchTab('mirror'), startMirror())) },
+    { group: 'Mirror', ic: '⤢', label: 'Toggle fullscreen stage', hint: 'Esc', run: () => { switchTab('mirror'); toggleStageFull(); } },
+    { group: 'Mirror', ic: '◉', label: 'Take screenshot to PC', run: () => { switchTab('tools'); $('#btnScreenshot').click(); } },
+    { group: 'Logcat', ic: state.logcatLive ? '■' : '●', label: state.logcatLive ? 'Stop live logcat' : 'Start live logcat', run: () => { switchTab('shell'); $('#btnLogcatLive').click(); } },
+    { group: 'Logcat', ic: '↧', label: 'Dump logcat', run: () => { switchTab('shell'); $('#btnLogcatDump').click(); } },
+    { group: 'Logcat', ic: '⌫', label: 'Clear logcat output', run: () => { switchTab('shell'); $('#btnLogcatClear').click(); } },
+    { group: 'Lists', ic: '▦', label: 'Refresh installed apps', run: () => { switchTab('apps'); } },
+    { group: 'Lists', ic: '▤', label: 'Refresh files', run: () => { switchTab('files'); } },
+    { group: 'Lists', ic: '◉', label: 'Refresh notifications', run: () => { switchTab('notifications'); } },
+    { group: 'Lists', ic: '›_', label: 'Clear shell history', run: () => { state.shellHistory = []; state.shellHistIdx = -1; toast('Shell history cleared'); } },
+  ];
+}
+
+function openPalette() {
+  state.paletteOpen = true;
+  state.paletteIdx = 0;
+  const pal = $('#palette');
+  pal.classList.remove('hidden');
+  const inp = $('#paletteInput');
+  inp.value = '';
+  renderPalette('');
+  requestAnimationFrame(() => inp.focus());
+}
+
+function closePalette() {
+  state.paletteOpen = false;
+  $('#palette').classList.add('hidden');
+}
+
+function renderPalette(query) {
+  const q = String(query || '').trim().toLowerCase();
+  const all = paletteActions();
+  const items = q ? all.filter((a) => `${a.group} ${a.label}`.toLowerCase().includes(q)) : all;
+  state.paletteFiltered = items;
+  if (state.paletteIdx >= items.length) state.paletteIdx = 0;
+  const list = $('#paletteList');
+  if (!items.length) { list.innerHTML = '<div class="pal-empty">No matching command</div>'; return; }
+  let html = '';
+  let lastGroup = '';
+  items.forEach((a, i) => {
+    if (a.group !== lastGroup) { html += `<div class="pal-group">${esc(a.group)}</div>`; lastGroup = a.group; }
+    html += `<div class="pal-item ${i === state.paletteIdx ? 'active' : ''}" data-idx="${i}">
+      <span class="pal-ic">${esc(a.ic || '›')}</span>
+      <span class="pal-label">${esc(a.label)}</span>
+      ${a.hint ? `<span class="pal-hint">${esc(a.hint)}</span>` : ''}
+    </div>`;
+  });
+  list.innerHTML = html;
+  const active = list.querySelector('.pal-item.active');
+  if (active) active.scrollIntoView({ block: 'nearest' });
+}
+
+function runPalette(idx) {
+  const item = state.paletteFiltered[idx];
+  if (!item) return;
+  closePalette();
+  try { const r = item.run(); if (r && r.catch) r.catch((e) => toast(errMsg(e), 'error')); }
+  catch (e) { toast(errMsg(e), 'error'); }
+}
+
+function bindPalette() {
+  const pal = $('#palette');
+  const inp = $('#paletteInput');
+  const list = $('#paletteList');
+
+  $('#openPalette').addEventListener('click', () => (state.paletteOpen ? closePalette() : openPalette()));
+  pal.addEventListener('mousedown', (e) => { if (e.target === pal) closePalette(); });
+  inp.addEventListener('input', () => { state.paletteIdx = 0; renderPalette(inp.value); });
+  inp.addEventListener('keydown', (e) => {
+    const len = state.paletteFiltered.length;
+    if (e.key === 'ArrowDown') { e.preventDefault(); if (len) { state.paletteIdx = (state.paletteIdx + 1) % len; renderPalette(inp.value); } }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); if (len) { state.paletteIdx = (state.paletteIdx - 1 + len) % len; renderPalette(inp.value); } }
+    else if (e.key === 'Enter') { e.preventDefault(); runPalette(state.paletteIdx); }
+    else if (e.key === 'Escape') { e.preventDefault(); closePalette(); }
+  });
+  list.addEventListener('click', (e) => {
+    const it = e.target.closest('.pal-item');
+    if (it) runPalette(Number(it.dataset.idx));
+  });
+  list.addEventListener('mousemove', (e) => {
+    const it = e.target.closest('.pal-item');
+    if (!it) return;
+    const idx = Number(it.dataset.idx);
+    if (idx === state.paletteIdx) return;
+    state.paletteIdx = idx;
+    $$('.pal-item', list).forEach((el) => el.classList.toggle('active', Number(el.dataset.idx) === idx));
+  });
+
+  document.addEventListener('keydown', (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      if (state.paletteOpen) closePalette(); else openPalette();
+      return;
+    }
+    if (e.key === 'Escape') {
+      if (state.paletteOpen) { closePalette(); return; }
+      const layout = $('.mirror-layout');
+      if (layout && layout.classList.contains('stage-full')) { toggleStageFull(false); return; }
+    }
+    const tag = (e.target && e.target.tagName ? e.target.tagName : '').toLowerCase();
+    const typing = tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target && e.target.isContentEditable);
+    if (!typing && !state.paletteOpen && !mod && !e.altKey && /^[1-7]$/.test(e.key)) {
+      switchTab(TABS[Number(e.key) - 1]);
+    }
+  });
+}
+
+// -------------------------------------------------------------------- clock ---
+
+function updateClock() {
+  const now = new Date();
+  const tEl = $('#clockTime');
+  const dEl = $('#clockDate');
+  if (tEl) tEl.textContent = now.toLocaleTimeString([], { hour12: false });
+  if (dEl) dEl.textContent = now.toLocaleDateString([], { weekday: 'short', day: '2-digit', month: 'short' });
+}
+
+// -------------------------------------------------------------------- init ---
+
+async function init() {
+  bindConnect();
+  bindMirrorEvents();
+  bindMirrorInteraction();
+  bindMirrorControls();
+  bindApps();
+  bindFiles();
+  bindShell();
+  bindTools();
+  bindPalette();
+  updateClock();
+  setInterval(updateClock, 1000);
+
+  $('#nav').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-tab]');
+    if (b) switchTab(b.dataset.tab);
+  });
+
+  $('#refreshDevices').addEventListener('click', () => refreshDevices());
+  $('#deviceSelect').addEventListener('change', async (e) => {
+    const serial = e.target.value;
+    if (!serial) return;
+    try {
+      await ac.devices.select(serial);
+      state.current = serial;
+      renderChrome();
+      await onDeviceChanged(true);
+    } catch (err) { toast(errMsg(err), 'error'); }
+  });
+
+  $('#btnTrackRefresh').addEventListener('click', () => refreshTrack().catch((e) => toast(errMsg(e), 'error')));
+  $('#trackAuto').addEventListener('change', () => {
+    if (state.activeTab !== 'track') return;
+    if ($('#trackAuto').checked) startTrackAuto(); else stopTrackAuto();
+  });
+  $('#btnNotifRefresh').addEventListener('click', () => loadNotifs().catch((e) => toast(errMsg(e), 'error')));
+
+  try {
+    state.info = await ac.appInfo();
+    const base = String(state.info.adbPath).split(/[\\/]/).pop();
+    const el = $('#sideAdb');
+    el.textContent = base;
+    el.title = state.info.adbPath;
+    el.style.color = state.info.found ? '' : 'var(--amber)';
+  } catch (_) {}
+
+  await refreshDevices(true);
+  refreshAgentStatus(true).catch(() => {});
+
+  setInterval(() => { refreshDevices(true).catch(() => {}); }, 3000);
+  setInterval(() => { if (state.current) refreshAgentStatus(true).catch(() => {}); }, 7000);
+
+  window.addEventListener('beforeunload', () => { try { ac.logcatStop(); } catch (_) {} });
+}
+
+window.addEventListener('DOMContentLoaded', init);
+
+

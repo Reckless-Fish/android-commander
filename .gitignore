@@ -1,0 +1,12 @@
+# dependencies
+node_modules/
+
+# companion agent build output (APK itself is committed so the app can install it)
+companion/build/
+companion/agent.keystore
+*.idsig
+
+# misc
+*.log
+.DS_Store
+Thumbs.db
