@@ -5,7 +5,7 @@
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const TABS = ['mirror', 'track', 'apps', 'files', 'notifications', 'shell', 'tools', 'controls', 'automate', 'network'];
+const TABS = ['mirror', 'track', 'apps', 'files', 'notifications', 'shell', 'tools', 'controls', 'automate', 'network', 'camera', 'walkie', 'comms', 'gallery', 'broadcast'];
 
 const state = {
   info: null, devices: [], current: null, devicesSig: '',
@@ -19,6 +19,7 @@ const state = {
   controls: null, controlsBusy: false, controlsLoadedFor: null,
   automations: [], autoMeta: null, audit: [],
   lan: null, netInfo: null, netScanning: false,
+  notifs: [], notifSource: '', otpHistory: JSON.parse(localStorage.getItem('dargo.otp') || '[]'),
 };
 
 // ---------------------------------------------------------------- helpers ---
@@ -234,6 +235,7 @@ function clearDeviceViews() {
   const pill = $('#agentPill'); if (pill) { pill.className = 'badge off'; pill.textContent = 'no device'; }
   const out = $('#agentOut'); if (out) out.classList.add('hidden');
   stopTrackAuto();
+  if (typeof window.dargoReset === 'function') { try { window.dargoReset(); } catch (_) {} }
   renderChrome();
 }
 
@@ -249,6 +251,11 @@ async function refreshActiveTab() {
     else if (tab === 'controls') await loadControls();
     else if (tab === 'automate') await loadAutomations();
     else if (tab === 'network') await initNetwork();
+    else if (tab === 'camera') { await dargoRefreshCaptures(); await dargoScreenStatus(); }
+    else if (tab === 'walkie') dargoWalkieStatus();
+    else if (tab === 'comms') await dargoCommsRefresh();
+    else if (tab === 'gallery') { /* user presses Load media */ }
+    else if (tab === 'broadcast') await dargoBroadcastTargets();
   } catch (e) { toast(errMsg(e), 'error'); }
 }
 
@@ -272,6 +279,12 @@ function switchTab(tab) {
   if (tab === 'controls') loadControls().catch((e) => toast(errMsg(e), 'error'));
   if (tab === 'automate') loadAutomations().catch((e) => toast(errMsg(e), 'error'));
   if (tab === 'network') initNetwork().catch((e) => toast(errMsg(e), 'error'));
+  if (tab === 'camera') { dargoRefreshCaptures().catch(() => {}); dargoScreenStatus().catch(() => {}); }
+  if (tab === 'walkie') dargoWalkieStatus();
+  if (tab === 'comms') dargoCommsRefresh().catch((e) => toast(errMsg(e), 'error'));
+  if (tab === 'broadcast') dargoBroadcastTargets().catch(() => {});
+  if (prev === 'camera') { if (typeof dargoCamClose === 'function') { dargoCamClose(true).catch(() => {}); } }
+  if (prev === 'walkie') { if (typeof dargoWalkieDisconnect === 'function') dargoWalkieDisconnect(); }
   renderChrome();
 }
 
@@ -737,14 +750,16 @@ function renderTrack(s) {
   ro.push(roLine('memory', mem.total ? `<b>${fmtBytes(mem.total - (mem.available ?? mem.free ?? 0))}</b> used / ${fmtBytes(mem.total)} · ${fmtBytes(mem.available ?? mem.free)} free` : '—'));
   $('#readoutBody').innerHTML = ro.join('');
   $('#readoutSync').textContent = `synced ${nowHMS()} · uptime ${fmtUptime(s.uptimeSeconds)}`;
+  if (typeof window.dargoOnTrack === 'function') { try { window.dargoOnTrack(s); } catch (_) {} }
 }
 
 function startTrackAuto() {
   stopTrackAuto();
   if (!$('#trackAuto').checked) return;
+  const iv = Math.max(1000, Number(($('#trackInterval') || {}).value) || 3000);
   state.trackTimer = setInterval(() => {
     if (state.activeTab === 'track' && state.current) refreshTrack().catch(() => {});
-  }, 3000);
+  }, iv);
 }
 function stopTrackAuto() {
   if (state.trackTimer) { clearInterval(state.trackTimer); state.trackTimer = null; }
@@ -872,6 +887,7 @@ async function loadFiles(dir) {
       <td class="actions">
         ${e.type === 'dir' ? '' : `<button class="small-btn" data-file="pull" data-path="${esc(full)}">Pull</button>`}
         ${e.type === 'dir' ? '' : `<button class="small-btn" data-file="edit" data-path="${esc(full)}">Edit</button>`}
+        <button class="small-btn" data-file="rename" data-path="${esc(full)}">Rename</button>
         <button class="small-btn danger" data-file="delete" data-path="${esc(full)}">Delete</button>
       </td>
     </tr>`;
@@ -928,6 +944,13 @@ function bindFiles() {
         if (edited === r.text) { toast('No changes'); return; }
         const w = await ac.files.writeText(path, edited);
         toast(w.code === 0 ? `Saved ${path.split('/').pop()} to device` : (w.output.trim() || 'Save failed'), w.code === 0 ? 'ok' : 'error');
+      } else if (file === 'rename') {
+        const oldName = path.split('/').pop();
+        const name = await askText(`Rename ${oldName}`, 'new name', oldName);
+        if (!name || !name.trim() || name.trim() === oldName) return;
+        await ac.files.rename(path, name.trim());
+        toast(`Renamed to ${name.trim()}`, 'ok');
+        await loadFiles(state.filesDir);
       } else if (file === 'delete') {
         const r = await ac.files.delete(path);
         if (!r.canceled) { toast('Deleted', 'ok'); await loadFiles(state.filesDir); }
@@ -954,36 +977,95 @@ function extractOtp(n) {
   return null;
 }
 
-async function loadNotifs() {
-  if (!state.current) { $('#notifList').innerHTML = ''; return; }
-  const el = $('#notifList');
-  const meta = $('#notifMeta');
-  el.innerHTML = '<div class="placeholder small">Reading notifications…</div>';
-  const res = await ac.notifications();
-  const items = Array.isArray(res) ? res : (res.items || []);
-  const source = Array.isArray(res) ? 'dumpsys' : res.source;
-  meta.textContent = `${items.length} captured · via ${source === 'agent' ? 'Companion Agent' : 'dumpsys'}`;
-  const srcNote = source === 'agent'
-    ? '<div class="muted small" style="margin-bottom:2px;">Live via Companion Agent (notification listener) — auto-captured on device.</div>'
-    : '<div class="muted small" style="margin-bottom:2px;">Via dumpsys — may be redacted on Android 12+. Install the Companion Agent for full content.</div>';
-  if (!items.length) {
-    el.innerHTML = srcNote + '<div class="placeholder small">No notifications returned.</div>';
+function saveOtpHistory() {
+  try { localStorage.setItem('dargo.otp', JSON.stringify(state.otpHistory.slice(0, 40))); } catch (_) {}
+}
+
+function rememberOtps(items) {
+  let changed = false;
+  for (const n of items) {
+    const code = extractOtp(n);
+    if (!code) continue;
+    if (state.otpHistory.some((o) => o.code === code && (o.text || '') === (n.text || '') && (o.title || '') === (n.title || ''))) continue;
+    state.otpHistory.unshift({ code, title: n.title || '', text: n.text || '', package: n.package || '', when: n.when || Date.now() });
+    changed = true;
+  }
+  if (changed) {
+    state.otpHistory = state.otpHistory.sort((a, b) => (b.when || 0) - (a.when || 0)).slice(0, 40);
+    saveOtpHistory();
+  }
+}
+
+function renderOtpVault() {
+  const el = $('#otpHistory');
+  if (!el) return;
+  const list = state.otpHistory || [];
+  if (!list.length) {
+    el.innerHTML = '<span class="muted small">Codes detected in notifications appear here for one-tap copy.</span>';
     return;
   }
-  el.innerHTML = srcNote + items.slice().sort((a, b) => (b.when || 0) - (a.when || 0)).map((n, i) => {
+  el.innerHTML = list.slice(0, 14).map((o) => `
+    <button class="otp-history-chip" data-otp="${esc(o.code)}" title="${esc(o.title || o.package)} — ${esc(o.text || '')}">
+      <b>${esc(o.code)}</b>
+      <span>${esc((o.title || o.package || '').slice(0, 18))}</span>
+      <em>${fmtTime(o.when)}</em>
+    </button>`).join('');
+}
+
+function notifFilter() {
+  const q = ($('#notifSearch')?.value || '').trim().toLowerCase();
+  const mode = $('#notifFilter')?.value || 'all';
+  let items = state.notifs.slice().sort((a, b) => (b.when || 0) - (a.when || 0));
+  if (mode === 'reply') items = items.filter((n) => n.hasReply);
+  if (mode === 'otp') items = items.filter((n) => !!extractOtp(n));
+  if (q) items = items.filter((n) => `${n.package || ''} ${n.title || ''} ${n.text || ''}`.toLowerCase().includes(q));
+  return items;
+}
+
+function renderNotifs() {
+  const el = $('#notifList');
+  const meta = $('#notifMeta');
+  if (!el) return;
+  const source = state.notifSource;
+  const all = state.notifs;
+  const items = notifFilter();
+  if (meta) meta.textContent = `${items.length}/${all.length} shown · via ${source === 'agent' ? 'Companion Agent' : 'dumpsys'}`;
+  const srcNote = source === 'agent'
+    ? '<div class="muted small" style="margin-bottom:2px;">Live via D-Argo Agent (notification listener) — auto-captured on device. Reply inline where a chat notification offers it.</div>'
+    : '<div class="muted small" style="margin-bottom:2px;">Via dumpsys — may be redacted on Android 12+. Install the D-Argo Agent for full content and inline replies.</div>';
+  if (!items.length) {
+    el.innerHTML = srcNote + `<div class="placeholder small">${all.length ? 'No notifications match the current filter.' : 'No notifications returned.'}</div>`;
+    return;
+  }
+  el.innerHTML = srcNote + items.slice(0, 120).map((n, i) => {
     const otp = extractOtp(n);
+    const canReply = source === 'agent' && n.hasReply && n.key;
     return `
-    <div class="notif" style="animation-delay:${Math.min(i, 12) * 18}ms">
+    <div class="notif" style="animation-delay:${Math.min(i, 12) * 18}ms" data-key="${esc(n.key || '')}">
       <div class="notif-head">
         <span class="pill blue">${esc(n.package)}</span>
         ${otp ? `<button class="otp-chip" data-otp="${esc(otp)}" title="Copy code to clipboard">OTP ${esc(otp)} ⧉</button>` : ''}
+        ${n.ongoing ? '<span class="pill gray">ongoing</span>' : ''}
         <span class="spacer"></span>
         <span class="notif-time">${fmtTime(n.when)}</span>
       </div>
       ${n.title ? `<div class="notif-title">${esc(n.title)}</div>` : ''}
       ${n.text ? `<div class="notif-text">${esc(n.text)}</div>` : ''}
+      ${canReply ? `<div class="notif-reply"><input placeholder="Reply from PC…" spellcheck="false" /><button class="small-btn primary" data-notif-reply>Send</button></div>` : ''}
     </div>`;
   }).join('');
+}
+
+async function loadNotifs() {
+  if (!state.current) { $('#notifList').innerHTML = ''; return; }
+  const el = $('#notifList');
+  el.innerHTML = '<div class="placeholder small">Reading notifications…</div>';
+  const res = await ac.notifications();
+  state.notifs = Array.isArray(res) ? res : (res.items || []);
+  state.notifSource = Array.isArray(res) ? 'dumpsys' : (res.source || 'dumpsys');
+  rememberOtps(state.notifs);
+  renderOtpVault();
+  renderNotifs();
 }
 
 // ------------------------------------------------------------------ shell ---

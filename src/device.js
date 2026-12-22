@@ -21,6 +21,7 @@ async function snapshot(serial) {
     'echo @@MEM', 'head -3 /proc/meminfo',
     'echo @@LOC', 'dumpsys location 2>/dev/null | grep -m6 -E "last location|Last Known Location"',
     'echo @@TRAFFIC', 'cat /proc/net/dev',
+    'echo @@SIMPROP', 'getprop | grep -E "gsm\\.(sim\\.operator\\.alpha|operator\\.alpha|sim\\.state|network\\.type|sim\\.operator\\.numeric)"',
     'echo @@END',
   ].join('; ');
 
@@ -40,6 +41,7 @@ async function snapshot(serial) {
 
   const screenOn = /mWakefulness=Awake/.test(power) || /Display Power: state=ON/.test(power);
   const foreground = parseForeground(activityLine);
+  const sim = parseProps(sec.SIMPROP || []);
 
   return {
     ts: Date.now(),
@@ -65,7 +67,24 @@ async function snapshot(serial) {
     storage,
     memory: mem,
     location: parseLocation(sec.LOC || []),
+    sim: {
+      simOperator: sim['gsm.sim.operator.alpha'] || '',
+      carrier: sim['gsm.operator.alpha'] || sim['gsm.sim.operator.alpha'] || '',
+      simState: sim['gsm.sim.state'] || '',
+      networkType: sim['gsm.network.type'] || '',
+      simNumeric: sim['gsm.sim.operator.numeric'] || '',
+    },
   };
+}
+
+/** Parse `[key]: [value]` lines from getprop. */
+function parseProps(arr) {
+  const out = {};
+  for (const line of arr) {
+    const m = line.match(/^\[([^\]]+)\]:\s*\[(.*)\]$/);
+    if (m) out[m[1]] = m[2];
+  }
+  return out;
 }
 
 function splitSections(raw) {
@@ -184,6 +203,8 @@ async function readControls(serial) {
     'echo @@AIR', 'settings get global airplane_mode_on',
     'echo @@LOC', 'settings get secure location_mode',
     'echo @@ROT', 'settings get system accelerometer_rotation',
+    'echo @@DEV', 'settings get global development_settings_enabled',
+    'echo @@WDBG', 'settings get global adb_wifi_enabled',
     'echo @@END',
   ].join('; ');
   const raw = await shell(serial, script, { timeout: 20000 });
@@ -206,6 +227,8 @@ async function readControls(serial) {
     airplane: flag(pick('AIR')),
     location: (num(pick('LOC')) || 0) > 0,
     autoRotate: pick('ROT') === '1',
+    developerOptions: pick('DEV') === '1',
+    wirelessDebugging: pick('WDBG') === '1',
   };
 }
 
@@ -263,6 +286,12 @@ async function applyControl(serial, key, value) {
       break;
     case 'location':
       commands = [`(cmd location set-location-enabled ${on ? 'true' : 'false'} 2>/dev/null || settings put secure location_mode ${on ? 3 : 0}) 2>&1`];
+      break;
+    case 'developerOptions':
+      commands = [`settings put global development_settings_enabled ${on ? 1 : 0}`];
+      break;
+    case 'wirelessDebugging':
+      commands = [`(settings put global adb_wifi_enabled ${on ? 1 : 0}; cmd wireless_debugging ${on ? 'enable' : 'disable'} 2>/dev/null || true) 2>&1`];
       break;
     default:
       throw new Error(`Unknown control: ${key}`);

@@ -25,4 +25,24 @@ final class Json {
     static String str(String s) {
         return "\"" + esc(s) + "\"";
     }
+
+    static String err(String message) {
+        return "{\"ok\":false,\"error\":" + str(message) + "}";
+    }
+
+    static String ok(String extra) {
+        return "{\"ok\":true" + (extra == null || extra.isEmpty() ? "" : "," + extra) + "}";
+    }
+
+    static String kv(String key, String value) {
+        return str(key) + ":" + str(value);
+    }
+
+    static String kv(String key, long value) {
+        return str(key) + ":" + value;
+    }
+
+    static String kv(String key, boolean value) {
+        return str(key) + ":" + value;
+    }
 }

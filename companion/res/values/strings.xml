@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">D-Argo Agent</string>
+    <string name="a11y_desc">Allows the D-Argo desktop console to perform swipe/pattern gestures and read the on-screen UI tree when you request it. No data leaves your devices.</string>
+</resources>

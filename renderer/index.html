@@ -2,28 +2,40 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'" />
-  <title>Android Commander</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'" />
+  <title>D-Argo // device ops terminal</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
 <div class="atmosphere" aria-hidden="true">
+  <canvas id="matrixBg" class="matrix-bg"></canvas>
   <div class="atmo-grid"></div>
   <div class="atmo-glow g1"></div>
   <div class="atmo-glow g2"></div>
   <div class="atmo-glow g3"></div>
   <div class="atmo-scan"></div>
   <div class="atmo-vignette"></div>
+  <div class="crt-lines"></div>
+</div>
+
+<div id="bootOverlay" class="boot-overlay" aria-hidden="true">
+  <div class="boot-box">
+    <div class="boot-logo">D<span>//</span>ARGO</div>
+    <div class="boot-lines" id="bootLines">
+      <div>&gt; opening desktop console…</div>
+      <div class="boot-ready">&gt; D-ARGO TERMINAL_</div>
+    </div>
+  </div>
 </div>
 
 <div id="app">
   <!-- ============================ SIDEBAR ============================ -->
   <aside class="sidebar">
     <div class="brand">
-      <div class="brand-mark"><span>AC</span><i class="brand-pulse"></i></div>
+      <div class="brand-mark"><span>D//A</span><i class="brand-pulse"></i></div>
       <div class="brand-text">
-        <div class="brand-name">Android Commander</div>
-        <div class="brand-sub">device ops console</div>
+        <div class="brand-name" data-text="D-Argo">D-Argo</div>
+        <div class="brand-sub">device ops terminal · v2</div>
       </div>
     </div>
 
@@ -38,6 +50,11 @@
       <button data-tab="controls"><i class="nav-ic">◐</i><span>Controls</span><kbd>8</kbd></button>
       <button data-tab="automate"><i class="nav-ic">⚡</i><span>Automations</span><kbd>9</kbd></button>
       <button data-tab="network"><i class="nav-ic">⌁</i><span>LAN Scanner</span><kbd>0</kbd></button>
+      <button data-tab="camera"><i class="nav-ic">⌾</i><span>Camera &amp; Recorders</span></button>
+      <button data-tab="walkie"><i class="nav-ic">◍</i><span>Walkie-Talkie</span></button>
+      <button data-tab="comms"><i class="nav-ic">✉</i><span>Comms · SMS · Calls</span></button>
+      <button data-tab="gallery"><i class="nav-ic">▣</i><span>Gallery</span></button>
+      <button data-tab="broadcast"><i class="nav-ic">⇶</i><span>Fleet Broadcast</span></button>
     </nav>
 
     <div class="side-foot">
@@ -212,11 +229,18 @@
         <div class="tab-head">
           <h2><span class="hash">//</span> Live tracking</h2>
           <span class="spacer"></span>
-          <label class="switch" title="Poll the device every 3 seconds">
+          <label class="switch" title="Poll the device automatically">
             <input type="checkbox" id="trackAuto" checked />
             <span class="sw-track"><span class="sw-knob"></span></span>
-            auto-refresh <em>3s</em>
+            auto-refresh
           </label>
+          <select id="trackInterval" class="ctl-select narrow-select" title="GPS / tracking poll interval">
+            <option value="1000">every 1 s</option>
+            <option value="2000">every 2 s</option>
+            <option value="3000" selected>every 3 s</option>
+            <option value="5000">every 5 s</option>
+            <option value="10000">every 10 s</option>
+          </select>
           <button id="btnTrackRefresh" class="btn">↻ Refresh now</button>
         </div>
 
@@ -233,6 +257,57 @@
 
         <div class="track-grid" id="trackGrid">
           <div class="card c-empty"><div class="placeholder small">No data yet — select a device.</div></div>
+        </div>
+
+        <div class="track-grid" id="trackExtras">
+          <div class="card">
+            <div class="card-head"><h3>Remote unlock <span class="pill green">saved locally</span></h3></div>
+            <p class="muted small">Saves a PIN or 3×3 pattern for this device on this PC only. Unlock wakes the screen, swipes up, then types the PIN or draws the pattern through the agent gesture engine.</p>
+            <div class="row wrap" style="margin-bottom:8px;">
+              <select id="unlockType" class="ctl-select narrow-select">
+                <option value="pin">PIN</option>
+                <option value="pattern">Pattern (1–9)</option>
+              </select>
+              <input id="unlockValue" type="password" placeholder="PIN or pattern digits" spellcheck="false" autocomplete="off" />
+              <button id="btnUnlockSave" class="btn">Save</button>
+              <button id="btnUnlockClear" class="btn ghost">Forget</button>
+            </div>
+            <div class="row wrap" style="align-items:center;">
+              <button id="btnUnlockNow" class="btn primary">▶ Unlock phone</button>
+              <span class="muted small" id="unlockStatus">no secret saved for this device</span>
+            </div>
+            <p class="muted small" style="margin-top:8px;">Pattern digits map like a phone keypad: <code>1 2 3 / 4 5 6 / 7 8 9</code>.</p>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h3>Lost-Phone Mode <span class="pill red">HIGH ALERT</span></h3></div>
+            <p class="muted small">Locks the phone, snaps a front-camera photo to Captures, starts the loud alarm loop and polls GPS every second.</p>
+            <div class="row wrap" style="align-items:center;">
+              <button id="btnLostToggle" class="btn danger-btn">☠ ACTIVATE LOST-PHONE MODE</button>
+              <span class="muted small" id="lostStatus">inactive</span>
+            </div>
+            <pre id="lostOut" class="readout-mini hidden"></pre>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h3>Geofence zones <span class="pill blue" id="geoCount">0</span></h3></div>
+            <div class="form-grid geo-form">
+              <label class="field full">Zone name<input id="geoName" placeholder="Home, Office, School…" spellcheck="false" /></label>
+              <label class="field">Latitude<input id="geoLat" placeholder="30.779681" spellcheck="false" /></label>
+              <label class="field">Longitude<input id="geoLon" placeholder="76.799725" spellcheck="false" /></label>
+              <label class="field">Radius (m)<input id="geoRadius" type="number" min="20" max="50000" value="150" /></label>
+              <div class="field full row wrap" style="gap:14px; align-items:center;">
+                <label class="switch"><input type="checkbox" id="geoOnEnter" checked /><span class="sw-track"><span class="sw-knob"></span></span> on enter</label>
+                <label class="switch"><input type="checkbox" id="geoOnExit" checked /><span class="sw-track"><span class="sw-knob"></span></span> on exit</label>
+                <label class="switch"><input type="checkbox" id="geoVibrate" /><span class="sw-track"><span class="sw-knob"></span></span> vibrate phone</label>
+              </div>
+            </div>
+            <div class="row wrap" style="margin-top:8px;">
+              <button id="btnGeoUseLive" class="btn ghost small-btn">Use live position</button>
+              <button id="btnGeoSave" class="btn primary small-btn">＋ Save zone</button>
+            </div>
+            <div id="geoList" class="log-list" style="margin-top:10px; max-height:200px;"><div class="placeholder small">No zones yet — add one above.</div></div>
+          </div>
         </div>
       </section>
 
@@ -280,8 +355,21 @@
         <div class="tab-head">
           <h2><span class="hash">//</span> Notifications</h2>
           <span class="spacer"></span>
+          <div class="search-box"><span>⌕</span><input id="notifSearch" placeholder="filter title / text / app…" spellcheck="false" /></div>
+          <select id="notifFilter" class="ctl-select" title="Filter notifications">
+            <option value="all">All notifications</option>
+            <option value="reply">With inline reply</option>
+            <option value="otp">Contains OTP</option>
+          </select>
           <span class="muted small" id="notifMeta"></span>
           <button id="btnNotifRefresh" class="btn">↻ Refresh</button>
+        </div>
+        <div id="otpHistoryWrap" class="card" style="flex:none; margin-bottom:12px; padding:10px 14px;">
+          <div class="card-head" style="margin-bottom:4px;">
+            <h3>OTP vault <span class="pill amber">auto-captured</span></h3>
+            <button id="btnOtpClear" class="btn ghost small-btn">Clear</button>
+          </div>
+          <div id="otpHistory" class="otp-history"><span class="muted small">Codes detected in notifications appear here for one-tap copy.</span></div>
         </div>
         <div id="notifList" class="notif-list"></div>
       </section>
@@ -369,8 +457,30 @@
           </div>
 
           <div class="card">
+            <div class="card-head"><h3>Diagnostics &amp; boost</h3><span class="badge" id="diagPill">idle</span></div>
+            <div id="diagInfo" class="kv"><div class="k">Status</div><div class="v muted">Run a tracking poll to read SIM / carrier info</div></div>
+            <div class="row wrap" style="margin-top:10px;">
+              <button id="btnBoost" class="btn primary">⚡ Free memory boost</button>
+              <button id="btnDiag" class="btn ghost">↻ Read diagnostics</button>
+            </div>
+            <pre id="boostOut" class="readout-mini hidden"></pre>
+          </div>
+
+          <div class="card wide">
+            <div class="card-head"><h3>Storage analyzer &amp; backups</h3><span class="badge off" id="storagePill">idle</span></div>
+            <div class="row wrap" style="margin-bottom:10px;">
+              <button id="btnAnalyzeStorage" class="btn primary">◎ Analyze storage</button>
+              <input id="backupPath" class="mono" placeholder="/sdcard/DCIM/Camera" value="/sdcard/DCIM/Camera" spellcheck="false" style="min-width:240px; flex:1;" />
+              <button id="btnBackupPull" class="btn">⬇ Backup folder to PC</button>
+              <button id="btnBackupOpen" class="btn ghost">Open backups folder</button>
+            </div>
+            <div id="storageBody" class="storage-grid"><div class="placeholder small">Press “Analyze storage” to break down the biggest folders and files on /sdcard.</div></div>
+            <pre id="backupOut" class="readout-mini hidden"></pre>
+          </div>
+
+          <div class="card wide">
             <div class="card-head"><h3>How control works</h3></div>
-            <p class="muted small">Everything runs through standard ADB: <code>input</code>, <code>wm</code>, <code>pm</code>, <code>am</code>, <code>cmd</code>, <code>dumpsys</code>, <code>screencap</code>. No root needed for USB / Wi-Fi use. The Companion Agent adds what shell cannot read (real location, notification content).</p>
+            <p class="muted small">Everything runs through standard ADB: <code>input</code>, <code>wm</code>, <code>pm</code>, <code>am</code>, <code>cmd</code>, <code>dumpsys</code>, <code>screencap</code>. No root needed for USB / Wi-Fi use. The D-Argo Agent adds what shell cannot read: live GPS, notification content + inline replies, SMS, contacts/calls, camera, recorders, walkie-talkie audio, clipboard, accessibility gestures + UI tree and MDM policies.</p>
           </div>
         </div>
       </section>
@@ -443,6 +553,58 @@
           </div>
 
           <div class="card">
+            <div class="card-head"><h3>Agent extras</h3><span class="badge off" id="ctlAgentPill">—</span></div>
+            <div class="row wrap" style="align-items:center; margin-bottom:8px;">
+              <select id="ctlDevToggle" class="ctl-select narrow-select">
+                <option value="developerOptions">Developer options</option>
+                <option value="wirelessDebugging">Wireless debugging</option>
+              </select>
+              <label class="switch"><input type="checkbox" id="ctlDevState" /><span class="sw-track"><span class="sw-knob"></span></span> enabled</label>
+              <button id="btnCtlDevApply" class="btn small-btn">Apply</button>
+            </div>
+            <div class="kv">
+              <div class="k">Volume streams</div>
+              <div class="v" id="volumeRows">
+                <div class="vol-row"><span>Media</span><input type="range" class="ctl-range vol-range" data-stream="music" min="0" max="100" value="50" /><b class="mono" id="vol-music-val">—</b></div>
+                <div class="vol-row"><span>Ring</span><input type="range" class="ctl-range vol-range" data-stream="ring" min="0" max="100" value="50" /><b class="mono" id="vol-ring-val">—</b></div>
+                <div class="vol-row"><span>Alarm</span><input type="range" class="ctl-range vol-range" data-stream="alarm" min="0" max="100" value="50" /><b class="mono" id="vol-alarm-val">—</b></div>
+                <div class="vol-row"><span>Call</span><input type="range" class="ctl-range vol-range" data-stream="call" min="0" max="100" value="50" /><b class="mono" id="vol-call-val">—</b></div>
+                <div class="vol-row"><span>Notify</span><input type="range" class="ctl-range vol-range" data-stream="notification" min="0" max="100" value="50" /><b class="mono" id="vol-notification-val">—</b></div>
+              </div>
+            </div>
+            <div class="row wrap" style="margin-top:8px;">
+              <button id="btnVolGet" class="btn small-btn">Read volumes</button>
+              <span class="mono small muted" id="clipStatus">clipboard —</span>
+              <button id="btnClipGet" class="btn small-btn">Get clipboard</button>
+              <button id="btnClipSet" class="btn small-btn">Push to phone</button>
+              <input id="clipValue" placeholder="text to copy into phone clipboard" spellcheck="false" style="min-width:180px; flex:1;" />
+            </div>
+            <div class="row wrap" style="margin-top:8px;">
+              <button id="btnAlarmStart" class="btn danger-btn small-btn">🔊 Alarm siren</button>
+              <button id="btnAlarmStop" class="btn small-btn">Stop alarm</button>
+              <button id="btnVibrate" class="btn small-btn">Vibrate</button>
+              <button id="btnUiTree" class="btn primary small-btn">▤ UI tree &amp; gestures</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h3>MDM &amp; lockdown</h3><span class="badge off" id="mdmPill">not active</span></div>
+            <p class="muted small">Device-admin policies require the D-Argo Agent to be set as device admin (or device owner) on the phone.</p>
+            <div class="row wrap">
+              <button id="btnMdmStatus" class="btn small-btn">Read MDM status</button>
+              <button id="btnMdmCamOff" class="btn small-btn">Disable camera</button>
+              <button id="btnMdmCamOn" class="btn small-btn">Enable camera</button>
+              <button id="btnMdmLock" class="btn small-btn">Lock device</button>
+            </div>
+            <div class="row wrap" style="margin-top:8px; align-items:center;">
+              <input id="mdmPkg" placeholder="com.package.to.hide" class="mono" style="min-width:200px; flex:1;" spellcheck="false" />
+              <button id="btnMdmHide" class="btn small-btn">Hide app</button>
+              <button id="btnMdmUnhide" class="btn small-btn">Unhide app</button>
+            </div>
+            <pre id="mdmOut" class="readout-mini hidden"></pre>
+          </div>
+
+          <div class="card">
             <div class="card-head"><h3>Energy &amp; radios cheat-sheet</h3></div>
             <div class="kv">
               <div class="k">Animations off</div><div class="v">Snappier UI on budget devices</div>
@@ -497,6 +659,231 @@
         </div>
         <p class="muted small" style="margin:10px 0 0;">Sweeps the /24 around this PC's LAN address with parallel pings, then checks ARP, reverse DNS and common ports (ADB 5555, Companion Agent 8765, Web 80/443/8080, SSH 22).</p>
       </section>
+
+      <!-- ========================= CAMERA & RECORDERS ========================= -->
+      <section id="tab-camera" class="tab">
+        <div class="tab-head">
+          <h2><span class="hash">//</span> Camera &amp; Recorders</h2>
+          <span class="spacer"></span>
+          <span class="muted small" id="camStatus">camera idle</span>
+          <button id="btnCamList" class="btn ghost">↻ Cameras</button>
+        </div>
+        <div class="cam-layout">
+          <div class="card cam-view-card">
+            <div class="card-head">
+              <h3>Remote camera</h3>
+              <select id="camLens" class="ctl-select narrow-select">
+                <option value="back">Back camera</option>
+                <option value="front">Front camera</option>
+              </select>
+              <span class="spacer"></span>
+              <span class="badge off" id="camLivePill">OFFLINE</span>
+            </div>
+            <div class="cam-stage" id="camStage">
+              <img id="camFrame" alt="Remote camera viewfinder" draggable="false" />
+              <div id="camPlaceholder" class="placeholder small">
+                <div class="ph-ring"><span>⌾</span></div>
+                <div class="ph-text">Open the phone camera to start the live viewfinder</div>
+              </div>
+            </div>
+            <div class="row wrap" style="margin-top:10px;">
+              <button id="btnCamOpen" class="btn primary">▶ Open camera</button>
+              <button id="btnCamClose" class="btn ghost">■ Close</button>
+              <button id="btnCamPhoto" class="btn">◉ Capture photo</button>
+              <button id="btnCamTorch" class="btn">☀ Torch</button>
+              <button id="btnCamRecord" class="btn danger-btn">● Record video</button>
+            </div>
+            <div class="row wrap" style="margin-top:8px; align-items:center;">
+              <span class="muted small">Zoom</span>
+              <input type="range" id="camZoom" class="ctl-range" min="100" max="400" step="10" value="100" style="max-width:220px;" />
+              <span class="mono small" id="camZoomVal">100%</span>
+              <span class="muted small" id="camInfo">no camera info</span>
+            </div>
+          </div>
+
+          <div class="cam-side">
+            <div class="card">
+              <div class="card-head"><h3>Voice recorder</h3><span class="badge off" id="voicePill">idle</span></div>
+              <p class="muted small">Records from the phone microphone. Stop to pull the clip to Captures on this PC.</p>
+              <div class="row wrap">
+                <button id="btnVoiceStart" class="btn primary">● Start recording</button>
+                <button id="btnVoiceStop" class="btn">■ Stop &amp; save</button>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head"><h3>Screen recorder</h3><span class="badge off" id="screenPill">idle</span></div>
+              <p class="muted small">Uses <code>adb shell screenrecord</code>. Stop to pull the MP4 to Captures.</p>
+              <div class="row wrap" style="align-items:center;">
+                <input id="screenSecs" type="number" min="5" max="300" value="180" class="narrow" title="Maximum seconds" />
+                <button id="btnScreenStart" class="btn primary">● Start</button>
+                <button id="btnScreenStop" class="btn">■ Stop &amp; save</button>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head">
+                <h3>Captures <span class="pill blue" id="capCount">0</span></h3>
+                <span class="spacer"></span>
+                <button id="btnCapFolder" class="btn ghost small-btn">Folder</button>
+                <button id="btnCapRefresh" class="btn ghost small-btn">↻</button>
+              </div>
+              <div id="capturesGrid" class="captures-grid"><div class="placeholder small">No captures yet — photos, videos, voice and screen recordings land here.</div></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========================= WALKIE-TALKIE ========================= -->
+      <section id="tab-walkie" class="tab">
+        <div class="tab-head">
+          <h2><span class="hash">//</span> Walkie-Talkie <span class="muted small">full-duplex PCM link · port 8766</span></h2>
+          <span class="spacer"></span>
+          <span class="badge off" id="walkiePill">disconnected</span>
+        </div>
+        <div class="walkie-layout">
+          <div class="card walkie-card">
+            <div class="card-head"><h3>Radio link</h3><span class="muted small" id="walkieStats">tx 0 B · rx 0 B</span></div>
+            <p class="muted small">Streams live audio between this PC's microphone/speakers and the phone's mic/loudspeaker through the D-Argo Agent. Hold <strong>PUSH TO TALK</strong> to transmit; incoming phone audio plays automatically.</p>
+            <div class="walkie-meter"><div id="walkieLevel" class="walkie-level"></div></div>
+            <div class="row wrap" style="margin:10px 0; align-items:center;">
+              <button id="btnWalkieStart" class="btn primary">⚡ Connect</button>
+              <button id="btnWalkieStop" class="btn">■ Disconnect</button>
+              <label class="switch"><input type="checkbox" id="walkieSpeaker" checked /><span class="sw-track"><span class="sw-knob"></span></span> play phone audio</label>
+              <label class="switch"><input type="checkbox" id="walkieMicMute" /><span class="sw-track"><span class="sw-knob"></span></span> mute my mic</label>
+            </div>
+            <button id="btnPTT" class="ptt-btn" disabled>🎙 HOLD TO TALK</button>
+            <div class="row wrap" style="margin-top:10px;">
+              <span class="muted small" id="walkieHint">Connect to arm push-to-talk. Allow microphone access when Windows asks.</span>
+            </div>
+          </div>
+          <div class="card walkie-log-card">
+            <div class="card-head"><h3>Link log</h3></div>
+            <div id="walkieLog" class="log-list"><div class="placeholder small">No link events yet.</div></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========================= COMMS ========================= -->
+      <section id="tab-comms" class="tab">
+        <div class="tab-head">
+          <h2><span class="hash">//</span> Comms · SMS · Calls · Contacts</h2>
+          <span class="spacer"></span>
+          <div class="seg" id="commsSeg" role="group" aria-label="Comms section">
+            <button data-comms="sms" class="on">SMS</button>
+            <button data-comms="contacts">Contacts</button>
+            <button data-comms="calls">Call log</button>
+            <button data-comms="dialer">Dialer</button>
+          </div>
+        </div>
+
+        <div id="comms-sms" class="comms-pane">
+          <div class="card" style="flex:none; margin-bottom:10px;">
+            <div class="row wrap" style="align-items:center;">
+              <input id="smsTo" placeholder="Recipient number" class="mono" style="min-width:170px; max-width:220px;" spellcheck="false" />
+              <input id="smsText" placeholder="Message text…" style="flex:1; min-width:240px;" spellcheck="false" />
+              <button id="btnSmsSend" class="btn primary">➤ Send SMS</button>
+              <button id="btnSmsRefresh" class="btn ghost">↻ Refresh</button>
+              <button id="btnSmsExport" class="btn ghost">⬇ Export backup</button>
+            </div>
+          </div>
+          <div class="card" style="flex:1; min-height:200px; display:flex; flex-direction:column;">
+            <div class="card-head">
+              <h3>Messages <span class="pill blue" id="smsCount">0</span></h3>
+              <span class="spacer"></span>
+              <div class="search-box narrow"><span>⌕</span><input id="smsSearch" placeholder="search number or text…" spellcheck="false" /></div>
+              <label class="switch small-switch"><input type="checkbox" id="smsUnreadOnly" /><span class="sw-track"><span class="sw-knob"></span></span> unread only</label>
+            </div>
+            <div id="smsList" class="sms-list"><div class="placeholder small">Press Refresh to load SMS from the phone (needs the D-Argo Agent + SMS permission).</div></div>
+          </div>
+        </div>
+
+        <div id="comms-contacts" class="comms-pane hidden">
+          <div class="card" style="flex:1; display:flex; flex-direction:column; min-height:200px;">
+            <div class="card-head">
+              <h3>Contacts <span class="pill blue" id="contactsCount">0</span></h3>
+              <span class="spacer"></span>
+              <div class="search-box narrow"><span>⌕</span><input id="contactsSearch" placeholder="search name or number…" spellcheck="false" /></div>
+              <button id="btnContactsRefresh" class="btn ghost small-btn">↻ Refresh</button>
+              <button id="btnContactsExport" class="btn ghost small-btn">⬇ Export .vcf</button>
+            </div>
+            <div id="contactsList" class="contacts-list"><div class="placeholder small">Press Refresh to load contacts from the phone.</div></div>
+          </div>
+        </div>
+
+        <div id="comms-calls" class="comms-pane hidden">
+          <div class="card" style="flex:1; display:flex; flex-direction:column; min-height:200px;">
+            <div class="card-head">
+              <h3>Call log <span class="pill blue" id="callsCount">0</span></h3>
+              <span class="spacer"></span>
+              <button id="btnCallsRefresh" class="btn ghost small-btn">↻ Refresh</button>
+            </div>
+            <div id="callsList" class="calls-list"><div class="placeholder small">Press Refresh to load the call log from the phone.</div></div>
+          </div>
+        </div>
+
+        <div id="comms-dialer" class="comms-pane hidden">
+          <div class="card" style="flex:none;">
+            <div class="card-head"><h3>Remote dialer</h3><span class="badge off" id="callPill">idle</span></div>
+            <div class="row wrap" style="align-items:center; margin-bottom:10px;">
+              <input id="dialNumber" placeholder="+91 98765 43210" class="mono" style="min-width:220px; flex:1;" spellcheck="false" />
+              <button id="btnDial" class="btn primary">📞 Dial</button>
+              <button id="btnCallAnswer" class="btn">☎ Answer</button>
+              <button id="btnCallEnd" class="btn danger-btn">✕ End call</button>
+            </div>
+            <div class="row wrap" style="align-items:center;">
+              <label class="switch"><input type="checkbox" id="callSpeaker" /><span class="sw-track"><span class="sw-knob"></span></span> speakerphone</label>
+              <label class="switch"><input type="checkbox" id="callMute" /><span class="sw-track"><span class="sw-knob"></span></span> mute microphone</label>
+            </div>
+            <p class="muted small" style="margin-top:8px;">Calls use the phone's telephony stack via the agent (needs CALL_PHONE / ANSWER_PHONE_CALLS permissions).</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========================= GALLERY ========================= -->
+      <section id="tab-gallery" class="tab">
+        <div class="tab-head">
+          <h2><span class="hash">//</span> Gallery</h2>
+          <span class="spacer"></span>
+          <div class="seg" id="gallerySeg" role="group" aria-label="Media kind">
+            <button data-kind="images" class="on">Photos</button>
+            <button data-kind="videos">Videos</button>
+            <button data-kind="audio">Audio</button>
+          </div>
+          <span class="muted small" id="galleryMeta">—</span>
+          <button id="btnGalleryRefresh" class="btn primary">↻ Load media</button>
+        </div>
+        <div id="galleryGrid" class="gallery-grid"><div class="placeholder small">Load photos, videos or audio stored on the phone. Thumbnails come from the D-Argo Agent.</div></div>
+      </section>
+
+      <!-- ========================= FLEET BROADCAST ========================= -->
+      <section id="tab-broadcast" class="tab">
+        <div class="tab-head">
+          <h2><span class="hash">//</span> Fleet broadcast <span class="muted small">send one action to every connected device</span></h2>
+          <span class="spacer"></span>
+          <button id="btnBroadcastRefresh" class="btn ghost">↻ Rescan devices</button>
+        </div>
+        <div class="card" style="flex:none; margin-bottom:12px;">
+          <div class="card-head"><h3>Targets</h3><span class="muted small" id="broadcastTargetMeta">—</span></div>
+          <div id="broadcastTargets" class="chip-row"><span class="muted small">No devices discovered yet.</span></div>
+        </div>
+        <div class="card" style="flex:none; margin-bottom:12px;">
+          <div class="card-head"><h3>Action</h3></div>
+          <div class="row wrap" style="align-items:center; margin-bottom:8px;">
+            <select id="broadcastType" class="ctl-select">
+              <option value="shell">ADB shell command</option>
+              <option value="key">Input key (wakeup, home, back, sleep, screenshot…)</option>
+              <option value="url">Open URL</option>
+              <option value="screenshot">Screenshot → PC</option>
+            </select>
+            <input id="broadcastValue" placeholder="e.g. pm list packages | wc -l   ·   wakeup   ·   https://example.com" style="flex:1; min-width:260px;" spellcheck="false" />
+            <button id="btnBroadcastRun" class="btn primary">⇶ Broadcast</button>
+          </div>
+          <p class="muted small" id="broadcastHint">Shell commands run with <code>adb shell</code> on every checked device. Screenshots are saved to Pictures → D-Argo.</p>
+        </div>
+        <div class="card" style="flex:1; min-height:140px; display:flex; flex-direction:column;">
+          <div class="card-head"><h3>Results</h3><span class="badge off" id="broadcastPill">idle</span></div>
+          <div id="broadcastResults" class="log-list"><div class="placeholder small">No broadcast run yet.</div></div>
+        </div>
+      </section>
     </div>
 
     <footer class="statusline">
@@ -514,6 +901,32 @@
   </main>
 </div>
 
+<!-- ========================= UI TREE MODAL ========================= -->
+<div id="uiTreeModal" class="palette hidden" role="dialog" aria-label="Accessibility UI tree">
+  <div class="palette-box uitree-box">
+    <div class="palette-input-row">
+      <span class="prompt">▤</span>
+      <b class="mono">UI TREE · ACCESSIBILITY</b>
+      <span class="spacer" style="flex:1;"></span>
+      <span class="muted small mono" id="uiTreeMeta">—</span>
+      <button id="btnUiTreeRefresh" class="btn ghost small-btn">↻ Read tree</button>
+      <button id="btnUiTreeClose" class="btn ghost small-btn">Close</button>
+    </div>
+    <div class="uitree-actions">
+      <button class="btn small-btn" data-a11yglobal="home">⌂ Home</button>
+      <button class="btn small-btn" data-a11yglobal="back">◀ Back</button>
+      <button class="btn small-btn" data-a11yglobal="recents">▢ Recents</button>
+      <button class="btn small-btn" data-a11yglobal="notifications">▾ Shade</button>
+      <button class="btn small-btn" data-a11yglobal="lock">🔒 Lock</button>
+      <span class="spacer" style="flex:1;"></span>
+      <input id="a11yGestureInput" placeholder="gesture points x,y;x,y;…" class="mono" style="min-width:190px;" spellcheck="false" />
+      <input id="a11yGestureMs" type="number" min="50" max="6000" value="400" class="narrow" title="Duration (ms)" />
+      <button id="btnA11yGesture" class="btn small-btn primary">Draw gesture</button>
+    </div>
+    <div id="uiTreeList" class="palette-list"><div class="placeholder small">Press “Read tree” to dump the active window's accessibility nodes, then tap a node to click it on the phone.</div></div>
+  </div>
+</div>
+
 <!-- ========================= COMMAND PALETTE ========================= -->
 <div id="palette" class="palette hidden" role="dialog" aria-label="Command palette">
   <div class="palette-box">
@@ -528,5 +941,6 @@
 
 <div id="toast" class="toast hidden"><i class="toast-ic"></i><span id="toastMsg"></span><i class="toast-bar"></i></div>
 <script src="app.js"></script>
+<script src="dargo.js"></script>
 </body>
 </html>

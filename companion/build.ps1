@@ -2,19 +2,37 @@ param(
     [switch]$SkipInstall,
     [string]$Serial = ""
 )
-# Builds the Commander Agent APK using only Android SDK build-tools + Android Studio JBR.
+# Builds the D-Argo Agent APK using only Android SDK build-tools + Android Studio JBR.
 $ErrorActionPreference = "Continue"
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $root
 
-$sdk = Join-Path $env:LOCALAPPDATA "Android\Sdk"
-$bt = Join-Path $sdk "build-tools\36.0.0"
-$androidJar = Join-Path $sdk "platforms\android-37.0\android.jar"
+$sdkCandidates = @(
+    (Join-Path $env:LOCALAPPDATA "Android\Sdk"),
+    (Join-Path $env:USERPROFILE "AppData\Local\Android\Sdk")
+)
+$sdk = $sdkCandidates | Where-Object { Test-Path (Join-Path $_ "build-tools") } | Select-Object -First 1
+if (-not $sdk) { throw "Android SDK not found" }
+
+$bt = Get-ChildItem (Join-Path $sdk "build-tools") -Directory | Sort-Object Name -Descending | Select-Object -First 1
+$bt = $bt.FullName
+$platforms = Get-ChildItem (Join-Path $sdk "platforms") -Directory | Sort-Object Name -Descending
+$androidJar = $null
+foreach ($pf in $platforms) {
+    $jar = Join-Path $pf.FullName "android.jar"
+    if (Test-Path $jar) { $androidJar = $jar; break }
+}
 $jdk = "C:\Program Files\Android\Android Studio\jbr"
+if (-not (Test-Path $jdk)) {
+    $jh = Get-Command java -ErrorAction SilentlyContinue
+    if ($jh) { $jdk = Split-Path -Parent (Split-Path -Parent $jh.Source) }
+}
 $adb = Join-Path $sdk "platform-tools\adb.exe"
-$py = "C:\Users\Pramod Kumar Kohli\Developer\video-use\.venv\Scripts\python.exe"
-if (-not (Test-Path $py)) { $py = "python" }
+if (-not (Test-Path $adb)) {
+    $cmd = Get-Command adb -ErrorAction SilentlyContinue
+    if ($cmd) { $adb = $cmd.Source }
+}
 
 $env:JAVA_HOME = $jdk
 $env:Path = "$jdk\bin;$env:Path"
@@ -55,7 +73,7 @@ $classes = @(Get-ChildItem -Recurse -Filter *.class "$build\classes" | ForEach-O
 if ($LASTEXITCODE -ne 0) { throw "d8 failed ($LASTEXITCODE)" }
 
 Write-Host "[5/7] package classes.dex into APK"
-& $py (Join-Path $root "adddex.py") "$build\base.apk" "$build\dex\classes.dex"
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root "adddex.ps1") "$build\base.apk" "$build\dex\classes.dex"
 if ($LASTEXITCODE -ne 0) { throw "adddex failed ($LASTEXITCODE)" }
 
 Write-Host "[6/7] zipalign"
@@ -65,10 +83,10 @@ if ($LASTEXITCODE -ne 0) { throw "zipalign failed ($LASTEXITCODE)" }
 Write-Host "[7/7] sign"
 $ks = Join-Path $root "agent.keystore"
 if (-not (Test-Path $ks)) {
-    & $keytool -genkeypair -keystore $ks -storepass android -keypass android -alias agent -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Commander Agent, O=Local, C=IN" 2>$null
+    & $keytool -genkeypair -keystore $ks -storepass android -keypass android -alias agent -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=D-Argo Agent, O=Local, C=IN" 2>$null
     if ($LASTEXITCODE -ne 0) { throw "keytool failed ($LASTEXITCODE)" }
 }
-$out = Join-Path $root "AndroidCommanderAgent.apk"
+$out = Join-Path $root "DArgoAgent.apk"
 if (Test-Path $out) { Remove-Item $out -Force }
 & $apksigner sign --ks $ks --ks-pass pass:android --key-pass pass:android --ks-key-alias agent --out $out "$build\aligned.apk"
 if ($LASTEXITCODE -ne 0) { throw "apksigner failed ($LASTEXITCODE)" }
@@ -80,5 +98,10 @@ if (-not $SkipInstall) {
     $target = @()
     if ($Serial -ne "") { $target = @("-s", $Serial) }
     & $adb @target install -r $out
-    if ($LASTEXITCODE -ne 0) { throw "adb install failed ($LASTEXITCODE)" }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Install failed (signature change?) - trying uninstall + install..."
+        & $adb @target uninstall com.pramod.androidcommander.agent | Out-Null
+        & $adb @target install $out
+        if ($LASTEXITCODE -ne 0) { throw "adb install failed ($LASTEXITCODE)" }
+    }
 }
