@@ -169,6 +169,112 @@ function parseLocation(arr) {
   return { lat: Number(m[1]), lon: Number(m[2]), source: 'last known (dumpsys)' };
 }
 
+// ------------------------------------------------------- device controls ---
+
+/** Read display, connectivity and animation settings in one batched shell call. */
+async function readControls(serial) {
+  const script = [
+    'echo @@BRIGHT', 'settings get system screen_brightness', 'settings get system screen_brightness_mode',
+    'echo @@TIMEOUT', 'settings get system screen_off_timeout',
+    'echo @@FONT', 'settings get system font_scale',
+    'echo @@ANIM', 'settings get global window_animation_scale', 'settings get global transition_animation_scale', 'settings get global animator_duration_scale',
+    'echo @@WIFI', 'settings get global wifi_on',
+    'echo @@BT', 'settings get global bluetooth_on',
+    'echo @@MOBILE', 'settings get global mobile_data',
+    'echo @@AIR', 'settings get global airplane_mode_on',
+    'echo @@LOC', 'settings get secure location_mode',
+    'echo @@ROT', 'settings get system accelerometer_rotation',
+    'echo @@END',
+  ].join('; ');
+  const raw = await shell(serial, script, { timeout: 20000 });
+  const sec = splitSections(raw);
+  const pick = (key, i = 0) => {
+    const arr = (sec[key] || []).map((x) => String(x).trim()).filter((x) => x && x !== 'null');
+    return arr[i] != null ? arr[i] : null;
+  };
+  const num = (v) => (v == null || v === 'null' || Number.isNaN(Number(v)) ? null : Number(v));
+  const flag = (v) => v === '1';
+  return {
+    brightness: num(pick('BRIGHT')),
+    autoBrightness: pick('BRIGHT', 1) === '1',
+    timeout: num(pick('TIMEOUT')),
+    fontScale: pick('FONT') != null ? Number(pick('FONT')) : 1,
+    animScale: pick('ANIM') != null ? Number(pick('ANIM')) : 1,
+    wifi: flag(pick('WIFI')),
+    bluetooth: flag(pick('BT')),
+    mobileData: flag(pick('MOBILE')),
+    airplane: flag(pick('AIR')),
+    location: (num(pick('LOC')) || 0) > 0,
+    autoRotate: pick('ROT') === '1',
+  };
+}
+
+/** Apply one device-control change. Returns the shell output (or throws). */
+async function applyControl(serial, key, value) {
+  const on = value === true || value === 'true' || value === 1 || value === '1';
+  const int = (v, min, max, def) => {
+    const n = Math.round(Number(v));
+    if (Number.isNaN(n)) return def;
+    return Math.max(min, Math.min(max, n));
+  };
+  let commands;
+  switch (key) {
+    case 'brightness': {
+      const v = int(value, 0, 255, 128);
+      commands = ['settings put system screen_brightness_mode 0', `settings put system screen_brightness ${v}`];
+      break;
+    }
+    case 'autoBrightness':
+      commands = [`settings put system screen_brightness_mode ${on ? 1 : 0}`];
+      break;
+    case 'timeout': {
+      const v = int(value, 5000, 1800000, 60000);
+      commands = [`settings put system screen_off_timeout ${v}`];
+      break;
+    }
+    case 'fontScale': {
+      const v = Math.max(0.7, Math.min(1.6, Number(value) || 1));
+      commands = [`settings put system font_scale ${v}`];
+      break;
+    }
+    case 'animScale': {
+      const v = Math.max(0, Math.min(2, Number(value)));
+      commands = [
+        `settings put global window_animation_scale ${v}`,
+        `settings put global transition_animation_scale ${v}`,
+        `settings put global animator_duration_scale ${v}`,
+      ];
+      break;
+    }
+    case 'autoRotate':
+      commands = [`settings put system accelerometer_rotation ${on ? 1 : 0}`];
+      break;
+    case 'wifi':
+      commands = [`svc wifi ${on ? 'enable' : 'disable'}`];
+      break;
+    case 'bluetooth':
+      commands = [`(cmd bluetooth_manager ${on ? 'enable' : 'disable'} 2>/dev/null || svc bluetooth ${on ? 'enable' : 'disable'}) 2>&1`];
+      break;
+    case 'mobileData':
+      commands = [`svc data ${on ? 'enable' : 'disable'} 2>&1`];
+      break;
+    case 'airplane':
+      commands = [`(cmd connectivity airplane-mode ${on ? 'enable' : 'disable'} 2>/dev/null || (settings put global airplane_mode_on ${on ? 1 : 0}; am broadcast -a android.intent.action.AIRPLANE_MODE --ez state ${on})) 2>&1`];
+      break;
+    case 'location':
+      commands = [`(cmd location set-location-enabled ${on ? 'true' : 'false'} 2>/dev/null || settings put secure location_mode ${on ? 3 : 0}) 2>&1`];
+      break;
+    default:
+      throw new Error(`Unknown control: ${key}`);
+  }
+  try {
+    const out = await shell(serial, commands.join('; '), { timeout: 15000 });
+    return { key, value, output: (out || '').trim() };
+  } catch (e) {
+    throw new Error(`Control "${key}" failed: ${e.message || e}`);
+  }
+}
+
 // ------------------------------------------------------------------- apps ---
 
 async function listApps(serial) {
@@ -241,4 +347,4 @@ async function listNotifications(serial) {
   return items;
 }
 
-module.exports = { snapshot, listApps, listFiles, listNotifications };
+module.exports = { snapshot, readControls, applyControl, listApps, listFiles, listNotifications };

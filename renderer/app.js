@@ -5,17 +5,20 @@
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const TABS = ['mirror', 'track', 'apps', 'files', 'notifications', 'shell', 'tools'];
+const TABS = ['mirror', 'track', 'apps', 'files', 'notifications', 'shell', 'tools', 'controls', 'automate', 'network'];
 
 const state = {
   info: null, devices: [], current: null, devicesSig: '',
   activeTab: 'mirror', mirroring: false, mirrorStarting: false,
   frameCount: 0, lastFps: 0, fpsHistory: [], trackTimer: null,
   filesDir: '/sdcard', apps: [], shellHistory: [], shellHistIdx: -1,
-  trackData: null, prevTraffic: null,
+  trackData: null, prevTraffic: null, history: { samples: [], locations: [] }, historyClearedAt: 0,
   agentOnline: false, agentInfo: null, lastSync: '',
   logcatLive: false, logcatRaw: [],
   paletteOpen: false, paletteFiltered: [], paletteIdx: 0,
+  controls: null, controlsBusy: false, controlsLoadedFor: null,
+  automations: [], autoMeta: null, audit: [],
+  lan: null, netInfo: null, netScanning: false,
 };
 
 // ---------------------------------------------------------------- helpers ---
@@ -80,6 +83,50 @@ function askText(title, placeholder, value = '') {
     });
     ov.addEventListener('mousedown', (e) => { if (e.target === ov) done(null); });
   });
+}
+
+function askMultiline(title, value = '', placeholder = '') {
+  return new Promise((resolve) => {
+    const ov = document.createElement('div');
+    ov.className = 'modal-overlay';
+    ov.innerHTML = `<div class="modal wide">
+      <h3>${esc(title)}</h3>
+      <textarea id="mText" spellcheck="false" placeholder="${esc(placeholder)}"></textarea>
+      <div class="modal-actions"><button id="mCancel">Cancel</button><button id="mOk" class="primary">Save to device</button></div>
+    </div>`;
+    document.body.appendChild(ov);
+    const ta = $('#mText', ov);
+    ta.value = value == null ? '' : String(value);
+    ta.focus();
+    const done = (v) => { ov.remove(); resolve(v); };
+    $('#mOk', ov).onclick = () => done(ta.value);
+    $('#mCancel', ov).onclick = () => done(null);
+    ov.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') done(null);
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) done(ta.value);
+    });
+    ov.addEventListener('mousedown', (e) => { if (e.target === ov) done(null); });
+  });
+}
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(String(text));
+      return true;
+    }
+  } catch (_) { /* fall through to legacy path */ }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = String(text);
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch (_) { return false; }
 }
 
 function needDevice() {
@@ -171,6 +218,7 @@ async function onDeviceChanged(isNewDevice) {
 
 function clearDeviceViews() {
   state.agentOnline = false; state.agentInfo = null; state.trackData = null;
+  state.history = { samples: [], locations: [] }; state.controls = null; state.controlsLoadedFor = null;
   const img = $('#mirrorImg'); img.classList.remove('live'); img.removeAttribute('src');
   $('#mirrorPlaceholder').style.display = '';
   $('#hudLive')?.classList.remove('on');
@@ -198,6 +246,9 @@ async function refreshActiveTab() {
     else if (tab === 'files') await loadFiles(state.filesDir);
     else if (tab === 'notifications') await loadNotifs();
     else if (tab === 'tools') await refreshAgentStatus();
+    else if (tab === 'controls') await loadControls();
+    else if (tab === 'automate') await loadAutomations();
+    else if (tab === 'network') await initNetwork();
   } catch (e) { toast(errMsg(e), 'error'); }
 }
 
@@ -218,6 +269,9 @@ function switchTab(tab) {
   if (tab === 'files') loadFiles(state.filesDir).catch((e) => toast(errMsg(e), 'error'));
   if (tab === 'notifications') loadNotifs().catch((e) => toast(errMsg(e), 'error'));
   if (tab === 'tools') refreshAgentStatus();
+  if (tab === 'controls') loadControls().catch((e) => toast(errMsg(e), 'error'));
+  if (tab === 'automate') loadAutomations().catch((e) => toast(errMsg(e), 'error'));
+  if (tab === 'network') initNetwork().catch((e) => toast(errMsg(e), 'error'));
   renderChrome();
 }
 
@@ -498,6 +552,10 @@ async function refreshTrack() {
   state.prevTraffic = now;
   state.trackData = s;
   state.lastSync = nowHMS();
+  try {
+    const hist = await ac.history.get();
+    if (hist && Array.isArray(hist.samples)) state.history = hist;
+  } catch (_) { /* history is optional */ }
   renderTrack(s);
   renderChrome();
 }
@@ -613,11 +671,57 @@ function renderTrack(s) {
     ${locBody}
   </div>`);
 
+  // ---- Argo-inspired: 24h battery/thermal curve + GPS trail ----
+  const histSamples = (state.history.samples || []).slice();
+  if (b.level != null) {
+    histSamples.push({ ts: s.ts || Date.now(), level: b.level, temp: b.temperature, voltage: b.voltage, live: true });
+  }
+  const trailPoints = (state.history.locations || []).slice();
+
+  cards.push(`<div class="card wide">
+    <div class="card-head">
+      <h3>Battery &amp; thermal history <span class="pill blue">24 h</span></h3>
+      <div class="row" style="gap:8px; align-items:center;">
+        <span class="muted small">sampled every ~30 s by the desktop engine</span>
+        <button class="btn ghost small-btn" id="btnHistClear">Clear</button>
+      </div>
+    </div>
+    <canvas id="batChart" class="chart-canvas" height="150"></canvas>
+    <div class="chart-legend" id="batLegend"></div>
+  </div>`);
+
+  cards.push(`<div class="card wide">
+    <div class="card-head">
+      <h3>Location trail <span class="pill green">GPS history</span></h3>
+      <span class="muted small" id="trailMeta">—</span>
+    </div>
+    <canvas id="trailChart" class="chart-canvas" height="170"></canvas>
+    <div class="chart-legend">
+      <span><i style="background:#5eead4"></i>path</span>
+      <span><i style="background:#38bdf8"></i>start</span>
+      <span><i style="background:#fb7185"></i>latest</span>
+      <span id="trailStats"></span>
+    </div>
+  </div>`);
+
   $('#trackGrid').innerHTML = cards.join('');
 
   const locBtn = $('#btnOpenLoc');
   if (locBtn) locBtn.addEventListener('click', () => {
-    window.open(`https://www.google.com/maps?q=${loc.lat},${loc.lon}`, '_blank');
+    ac.openExternal(`https://www.google.com/maps?q=${loc.lat},${loc.lon}`).catch(() => window.open(`https://www.google.com/maps?q=${loc.lat},${loc.lon}`, '_blank'));
+  });
+
+  drawBatteryChart(histSamples);
+  drawTrailChart(trailPoints, loc && locSource ? loc : null);
+
+  const histBtn = $('#btnHistClear');
+  if (histBtn) histBtn.addEventListener('click', async () => {
+    try {
+      await ac.history.clear();
+      state.history = { samples: [], locations: [] };
+      toast('Telemetry history cleared', 'ok');
+      renderTrack(state.trackData || s);
+    } catch (e) { toast(errMsg(e), 'error'); }
   });
 
   // system readout
@@ -675,6 +779,7 @@ function renderApps() {
       <td class="actions">
         <button class="small-btn" data-app="launch" data-pkg="${esc(a.package)}">Launch</button>
         <button class="small-btn" data-app="stop" data-pkg="${esc(a.package)}">Stop</button>
+        <button class="small-btn" data-app="pullApk" data-pkg="${esc(a.package)}">Export APK</button>
         <button class="small-btn" data-app="details" data-pkg="${esc(a.package)}">Details</button>
         <button class="small-btn" data-app="clear" data-pkg="${esc(a.package)}">Clear data</button>
         <button class="small-btn danger" data-app="uninstall" data-pkg="${esc(a.package)}">Uninstall</button>
@@ -712,6 +817,9 @@ function bindApps() {
       } else if (app === 'stop') {
         await ac.apps.forceStop(pkg);
         toast(`Force-stopped ${pkg}`, 'ok');
+      } else if (app === 'pullApk') {
+        const r = await ac.apps.pullApk(pkg);
+        if (!r.canceled) toast(r.code === 0 ? `APK saved → ${r.savedTo}` : (r.output.trim() || 'APK export failed'), r.code === 0 ? 'ok' : 'error');
       } else if (app === 'details') {
         const out = await ac.apps.details(pkg);
         outEl.textContent = out.trim() || '(no details)';
@@ -763,6 +871,7 @@ async function loadFiles(dir) {
       <td class="mono small muted">${esc(e.date || '')}</td>
       <td class="actions">
         ${e.type === 'dir' ? '' : `<button class="small-btn" data-file="pull" data-path="${esc(full)}">Pull</button>`}
+        ${e.type === 'dir' ? '' : `<button class="small-btn" data-file="edit" data-path="${esc(full)}">Edit</button>`}
         <button class="small-btn danger" data-file="delete" data-path="${esc(full)}">Delete</button>
       </td>
     </tr>`;
@@ -812,6 +921,13 @@ function bindFiles() {
       if (file === 'pull') {
         const r = await ac.files.pull(path);
         if (!r.canceled) toast(r.code === 0 ? `Saved to ${r.savedTo}` : r.output.trim(), r.code === 0 ? 'ok' : 'error');
+      } else if (file === 'edit') {
+        const r = await ac.files.readText(path);
+        const edited = await askMultiline(`Edit ${path.split('/').pop()}`, r.text, 'File contents…');
+        if (edited == null) return;
+        if (edited === r.text) { toast('No changes'); return; }
+        const w = await ac.files.writeText(path, edited);
+        toast(w.code === 0 ? `Saved ${path.split('/').pop()} to device` : (w.output.trim() || 'Save failed'), w.code === 0 ? 'ok' : 'error');
       } else if (file === 'delete') {
         const r = await ac.files.delete(path);
         if (!r.canceled) { toast('Deleted', 'ok'); await loadFiles(state.filesDir); }
@@ -821,6 +937,22 @@ function bindFiles() {
 }
 
 // ----------------------------------------------------------- notifications ---
+
+/** Best-effort OTP / verification code extractor (Argo-inspired one-tap copy). */
+function extractOtp(n) {
+  const text = `${n.title || ''} ${n.text || ''}`.replace(/\s+/g, ' ').trim();
+  if (!text) return null;
+  const patterns = [
+    /\b(?:otp|o\.t\.p|verification code|verify code|security code|login code|passcode|one[- ]time (?:password|code))\D{0,24}(\d{4,8})\b/i,
+    /\b(\d{4,8})\b\s*(?:is your|as your|for your)?\s*(?:otp|o\.t\.p|verification code|verification|security code|login code|passcode)\b/i,
+    /\b(?:code|pin)\s*(?:is|:|-)?\s*(\d{4,8})\b/i,
+  ];
+  for (const re of patterns) {
+    const m = text.match(re);
+    if (m && m[1]) return m[1];
+  }
+  return null;
+}
 
 async function loadNotifs() {
   if (!state.current) { $('#notifList').innerHTML = ''; return; }
@@ -838,15 +970,20 @@ async function loadNotifs() {
     el.innerHTML = srcNote + '<div class="placeholder small">No notifications returned.</div>';
     return;
   }
-  el.innerHTML = srcNote + items.slice().sort((a, b) => (b.when || 0) - (a.when || 0)).map((n, i) => `
+  el.innerHTML = srcNote + items.slice().sort((a, b) => (b.when || 0) - (a.when || 0)).map((n, i) => {
+    const otp = extractOtp(n);
+    return `
     <div class="notif" style="animation-delay:${Math.min(i, 12) * 18}ms">
       <div class="notif-head">
         <span class="pill blue">${esc(n.package)}</span>
+        ${otp ? `<button class="otp-chip" data-otp="${esc(otp)}" title="Copy code to clipboard">OTP ${esc(otp)} ⧉</button>` : ''}
+        <span class="spacer"></span>
         <span class="notif-time">${fmtTime(n.when)}</span>
       </div>
       ${n.title ? `<div class="notif-title">${esc(n.title)}</div>` : ''}
       ${n.text ? `<div class="notif-text">${esc(n.text)}</div>` : ''}
-    </div>`).join('');
+    </div>`;
+  }).join('');
 }
 
 // ------------------------------------------------------------------ shell ---
@@ -1074,6 +1211,732 @@ function bindConnect() {
   });
 }
 
+// ------------------------------------------- charts & history (Argo-inspired) ---
+
+function setupCanvas(canvas, cssHeight) {
+  if (!canvas) return null;
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(220, Math.round(canvas.clientWidth || 600));
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(cssHeight * dpr);
+  canvas.style.height = `${cssHeight}px`;
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w, h: cssHeight };
+}
+
+function drawEmptyChart(canvas, h, msg) {
+  const g = setupCanvas(canvas, h);
+  if (!g) return;
+  const { ctx, w } = g;
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = 'rgba(111, 138, 166, .88)';
+  ctx.font = '12px "Segoe UI", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(msg, w / 2, h / 2);
+}
+
+function drawBatteryChart(samples) {
+  const canvas = $('#batChart');
+  if (!canvas) return;
+  const legend = $('#batLegend');
+  const pts = (samples || []).filter((p) => p && p.ts && p.level != null).sort((a, b) => a.ts - b.ts);
+  if (pts.length < 2) {
+    drawEmptyChart(canvas, 150, 'Collecting samples — the battery curve fills in as the desktop engine polls (~30 s).');
+    if (legend) legend.innerHTML = pts.length ? `<span><i style="background:#2dd4bf"></i>battery ${pts[0].level}%</span>` : '';
+    return;
+  }
+  const g = setupCanvas(canvas, 150);
+  if (!g) return;
+  const { ctx, w, h } = g;
+  const padL = 36, padR = 36, padT = 12, padB = 20;
+  const t0 = pts[0].ts;
+  const t1 = Math.max(pts[pts.length - 1].ts, t0 + 60000);
+  const x = (ts) => padL + ((ts - t0) / (t1 - t0)) * (w - padL - padR);
+  const yPct = (v) => padT + (1 - Math.max(0, Math.min(100, v)) / 100) * (h - padT - padB);
+
+  ctx.clearRect(0, 0, w, h);
+  ctx.strokeStyle = 'rgba(125, 211, 252, .10)';
+  ctx.lineWidth = 1;
+  ctx.font = '10px "Cascadia Code", monospace';
+  ctx.fillStyle = 'rgba(111, 138, 166, .9)';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  for (const pct of [0, 25, 50, 75, 100]) {
+    const y = yPct(pct);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+    ctx.fillText(`${pct}%`, padL - 6, y);
+  }
+
+  // temperature scale (right axis)
+  const temps = pts.map((p) => p.temp).filter((v) => v != null);
+  if (temps.length) {
+    const tMin = Math.min(...temps) - 3;
+    const tMax = Math.max(...temps) + 3;
+    const yTemp = (v) => padT + (1 - (v - tMin) / Math.max(1, tMax - tMin)) * (h - padT - padB);
+    ctx.textAlign = 'left';
+    ctx.fillStyle = 'rgba(251, 191, 36, .78)';
+    ctx.fillText(`${Math.round(tMax)}°`, w - padR + 6, yTemp(tMax));
+    ctx.fillText(`${Math.round(tMin)}°`, w - padR + 6, yTemp(tMin));
+
+    ctx.beginPath();
+    let started = false;
+    for (const p of pts) {
+      if (p.temp == null) continue;
+      const px = x(p.ts), py = yTemp(p.temp);
+      if (!started) { ctx.moveTo(px, py); started = true; } else ctx.lineTo(px, py);
+    }
+    ctx.strokeStyle = 'rgba(251, 191, 36, .85)';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+  }
+
+  // battery area + line
+  ctx.beginPath();
+  pts.forEach((p, i) => { const px = x(p.ts), py = yPct(p.level); if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py); });
+  ctx.lineTo(x(pts[pts.length - 1].ts), h - padB);
+  ctx.lineTo(x(pts[0].ts), h - padB);
+  ctx.closePath();
+  const grad = ctx.createLinearGradient(0, padT, 0, h - padB);
+  grad.addColorStop(0, 'rgba(45, 212, 187, .32)');
+  grad.addColorStop(1, 'rgba(45, 212, 187, 0)');
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  ctx.beginPath();
+  pts.forEach((p, i) => { const px = x(p.ts), py = yPct(p.level); if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py); });
+  ctx.strokeStyle = '#5eead4';
+  ctx.lineWidth = 2;
+  ctx.lineJoin = 'round';
+  ctx.stroke();
+
+  const lastPt = pts[pts.length - 1];
+  ctx.beginPath();
+  ctx.arc(x(lastPt.ts), yPct(lastPt.level), 3, 0, Math.PI * 2);
+  ctx.fillStyle = '#5eead4';
+  ctx.fill();
+
+  // x axis labels
+  ctx.fillStyle = 'rgba(111, 138, 166, .9)';
+  ctx.textBaseline = 'top';
+  ctx.textAlign = 'left';
+  ctx.fillText(new Date(t0).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), padL, h - padB + 5);
+  ctx.textAlign = 'right';
+  ctx.fillText(new Date(t1).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), w - padR, h - padB + 5);
+
+  if (legend) {
+    const levels = pts.map((p) => p.level);
+    const maxTemp = temps.length ? Math.max(...temps) : null;
+    legend.innerHTML = `
+      <span><i style="background:#5eead4"></i>battery ${lastPt.level}% (min ${Math.min(...levels)}% · max ${Math.max(...levels)}%)</span>
+      ${maxTemp != null ? `<span><i style="background:#fbbf24"></i>temperature (max ${Math.round(maxTemp)} °C)</span>` : ''}
+      <span>${pts.length} sample${pts.length === 1 ? '' : 's'}</span>`;
+  }
+}
+
+function drawTrailChart(points, liveLoc) {
+  const canvas = $('#trailChart');
+  if (!canvas) return;
+  const meta = $('#trailMeta');
+  const stats = $('#trailStats');
+  const all = (points || [])
+    .map((p) => ({ lat: Number(p.lat), lon: Number(p.lon), ts: p.ts }))
+    .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lon));
+  if (liveLoc && Number.isFinite(Number(liveLoc.lat)) && Number.isFinite(Number(liveLoc.lon))) {
+    const lastP = all[all.length - 1];
+    const same = lastP && Math.abs(lastP.lat - liveLoc.lat) < 1e-5 && Math.abs(lastP.lon - liveLoc.lon) < 1e-5;
+    if (!same) all.push({ lat: Number(liveLoc.lat), lon: Number(liveLoc.lon), ts: Date.now(), live: true });
+  }
+  const haversine = (a, b) => {
+    const R = 6371000, rad = (x) => (x * Math.PI) / 180;
+    const dLat = rad(b.lat - a.lat), dLon = rad(b.lon - a.lon);
+    const s = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLon / 2) ** 2;
+    return 2 * R * Math.asin(Math.sqrt(s));
+  };
+  let span = 0;
+  for (let i = 1; i < all.length; i++) span += haversine(all[i - 1], all[i]);
+  const fmtDist = (m) => (m >= 1000 ? `${(m / 1000).toFixed(2)} km` : `${Math.round(m)} m`);
+  if (meta) meta.textContent = all.length ? `${all.length} fix${all.length === 1 ? '' : 'es'} · ~${fmtDist(span)} travelled` : 'no fixes yet';
+  if (stats) stats.textContent = all.length ? `latest ${all[all.length - 1].lat.toFixed(5)}, ${all[all.length - 1].lon.toFixed(5)}` : '';
+
+  if (all.length < 2) {
+    drawEmptyChart(canvas, 170, 'No GPS trail yet — keep the Companion Agent running with Location on; the desktop engine records a point every ~15 s when you move.');
+    return;
+  }
+
+  const g = setupCanvas(canvas, 170);
+  if (!g) return;
+  const { ctx, w, h } = g;
+  const pad = 22;
+  const lats = all.map((p) => p.lat), lons = all.map((p) => p.lon);
+  const minLat = Math.min(...lats), maxLat = Math.max(...lats);
+  const minLon = Math.min(...lons), maxLon = Math.max(...lons);
+  // aspect-correct projection: scale longitude by cos(latitude)
+  const midLat = (minLat + maxLat) / 2;
+  const kx = Math.cos((midLat * Math.PI) / 180) || 1;
+  const spanX = Math.max(1e-6, (maxLon - minLon) * kx);
+  const spanY = Math.max(1e-6, maxLat - minLat);
+  const scale = Math.min((w - pad * 2) / spanX, (h - pad * 2) / spanY);
+  const offX = (w - spanX * scale) / 2;
+  const offY = (h - spanY * scale) / 2;
+  const px = (lon) => offX + (lon - minLon) * kx * scale;
+  const py = (lat) => h - offY - (lat - minLat) * scale;
+
+  ctx.clearRect(0, 0, w, h);
+  ctx.strokeStyle = 'rgba(125, 211, 252, .07)';
+  ctx.lineWidth = 1;
+  for (let gx = pad; gx < w; gx += 50) { ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, h); ctx.stroke(); }
+  for (let gy = pad; gy < h; gy += 50) { ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(w, gy); ctx.stroke(); }
+
+  ctx.beginPath();
+  all.forEach((p, i) => { const X = px(p.lon), Y = py(p.lat); if (i === 0) ctx.moveTo(X, Y); else ctx.lineTo(X, Y); });
+  ctx.strokeStyle = 'rgba(94, 234, 212, .9)';
+  ctx.lineWidth = 2.2;
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.stroke();
+
+  const startPt = all[0];
+  ctx.beginPath(); ctx.arc(px(startPt.lon), py(startPt.lat), 4.5, 0, Math.PI * 2);
+  ctx.fillStyle = '#38bdf8'; ctx.fill();
+
+  const step = Math.max(1, Math.floor(all.length / 24));
+  ctx.fillStyle = 'rgba(94, 234, 212, .8)';
+  for (let i = step; i < all.length - 1; i += step) {
+    ctx.beginPath(); ctx.arc(px(all[i].lon), py(all[i].lat), 2, 0, Math.PI * 2); ctx.fill();
+  }
+
+  const endPt = all[all.length - 1];
+  ctx.beginPath(); ctx.arc(px(endPt.lon), py(endPt.lat), 5.5, 0, Math.PI * 2);
+  ctx.fillStyle = '#fb7185'; ctx.fill();
+  ctx.strokeStyle = 'rgba(251, 113, 133, .35)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(px(endPt.lon), py(endPt.lat), 9, 0, Math.PI * 2); ctx.stroke();
+}
+
+// ---------------------------------------------- device controls (Argo-inspired) ---
+
+const CTL_TOGGLES = [
+  ['ctlWifi', 'wifi'], ['ctlBluetooth', 'bluetooth'], ['ctlMobile', 'mobileData'],
+  ['ctlAirplane', 'airplane'], ['ctlLocation', 'location'],
+];
+
+function setBadgePill(el, text, on) {
+  if (!el) return;
+  el.textContent = text;
+  el.className = `badge ${on ? 'on' : 'off'}`;
+}
+
+async function loadControls() {
+  const meta = $('#ctlMeta');
+  if (!state.current) {
+    if (meta) meta.textContent = 'no device selected';
+    return;
+  }
+  const c = await ac.controls.get();
+  state.controls = c;
+  state.controlsLoadedFor = state.current;
+  renderControls(c);
+}
+
+function renderControls(c) {
+  if (!c) return;
+  const meta = $('#ctlMeta');
+  if (meta) meta.textContent = `read from device · ${nowHMS()}`;
+  const setVal = (id, v) => { const el = $(`#${id}`); if (el) el.value = v == null ? '' : String(v); };
+  const setChk = (id, v) => { const el = $(`#${id}`); if (el) el.checked = !!v; };
+  if (c.brightness != null) setVal('ctlBrightness', c.brightness);
+  const bv = $('#ctlBrightVal'); if (bv) bv.textContent = c.brightness != null ? `${c.brightness} / 255` : '—';
+  setChk('ctlAutoBright', c.autoBrightness);
+  const pickNearest = (id, value) => {
+    const el = $(`#${id}`);
+    if (!el) return;
+    if (value == null) { el.value = ''; return; }
+    const opts = Array.from(el.options).map((o) => Number(o.value)).filter((n) => !Number.isNaN(n));
+    el.value = String(opts.reduce((a, b) => (Math.abs(b - value) < Math.abs(a - value) ? b : a), opts[0]));
+  };
+  pickNearest('ctlTimeout', c.timeout);
+  pickNearest('ctlFont', c.fontScale);
+  pickNearest('ctlAnim', c.animScale);
+  setChk('ctlAutoRotate', c.autoRotate);
+  for (const [id, key] of CTL_TOGGLES) setChk(id, c[key]);
+  setBadgePill($('#ctlDisplayPill'), c.brightness != null ? `${c.brightness}/255` : 'display', c.brightness != null);
+  const connOn = !!(c.wifi || c.mobileData || c.bluetooth);
+  setBadgePill($('#ctlConnPill'), connOn ? 'radios on' : 'all off', connOn);
+}
+
+async function applyCtl(key, value, label) {
+  if (!state.current) { toast('No device selected. Connect a device first.', 'error'); return; }
+  if (state.controlsBusy) { loadControls().catch(() => {}); return; }
+  state.controlsBusy = true;
+  try {
+    await ac.controls.set(key, value);
+    toast(label || `${key} updated`, 'ok');
+    if (['wifi', 'bluetooth', 'mobileData', 'airplane', 'location'].includes(key)) {
+      await new Promise((r) => setTimeout(r, 600));
+    }
+    await loadControls();
+  } catch (e) {
+    toast(errMsg(e), 'error');
+    try { await loadControls(); } catch (_) {}
+  } finally {
+    state.controlsBusy = false;
+  }
+}
+
+function bindControls() {
+  const refresh = $('#btnControlsRefresh');
+  if (refresh) refresh.addEventListener('click', async () => {
+    if (!needDevice()) return;
+    try { await loadControls(); toast('Device settings refreshed', 'ok'); }
+    catch (e) { toast(errMsg(e), 'error'); }
+  });
+
+  const bright = $('#ctlBrightness');
+  if (bright) {
+    bright.addEventListener('input', () => { const bv = $('#ctlBrightVal'); if (bv) bv.textContent = `${bright.value} / 255`; });
+    bright.addEventListener('change', () => applyCtl('brightness', Number(bright.value), `Brightness set to ${bright.value} / 255`));
+  }
+  const onChk = (id, key, label) => {
+    const el = $(`#${id}`);
+    if (el) el.addEventListener('change', () => applyCtl(key, el.checked, `${label} ${el.checked ? 'enabled' : 'disabled'}`));
+  };
+  onChk('ctlAutoBright', 'autoBrightness', 'Auto-brightness');
+  onChk('ctlAutoRotate', 'autoRotate', 'Auto-rotate');
+  for (const [id, key] of CTL_TOGGLES) {
+    const el = $(`#${id}`);
+    if (el) el.addEventListener('change', () => applyCtl(key, el.checked, `${key} ${el.checked ? 'ON' : 'OFF'}`));
+  }
+  const onSel = (id, key, label) => {
+    const el = $(`#${id}`);
+    if (el) el.addEventListener('change', () => {
+      const txt = el.options[el.selectedIndex] ? el.options[el.selectedIndex].textContent : el.value;
+      applyCtl(key, key === 'timeout' || key === 'fontScale' || key === 'animScale' ? Number(el.value) : el.value, `${label} → ${txt}`);
+    });
+  };
+  onSel('ctlTimeout', 'timeout', 'Screen timeout');
+  onSel('ctlFont', 'fontScale', 'Font scale');
+  onSel('ctlAnim', 'animScale', 'Animation scale');
+
+  const grid = $('#controlsGrid');
+  if (grid) grid.addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-ctlkey]');
+    if (!btn) return;
+    if (!needDevice()) return;
+    try {
+      await ac.input.key(btn.dataset.ctlkey);
+      toast(`Key sent: ${btn.dataset.ctlkey}`, 'ok');
+    } catch (err) { toast(errMsg(err), 'error'); }
+  });
+}
+
+// ---------------------------------------------------- automations (Argo-inspired) ---
+
+const RULE_TEMPLATES = [
+  { label: 'Low battery alert', rule: { name: 'Low battery alert', condition: { type: 'battery_low', value: 20 }, action: { type: 'notify', value: '' }, cooldownMin: 30 } },
+  { label: 'Charger unplugged', rule: { name: 'Charger unplugged', condition: { type: 'unplugged', value: 0 }, action: { type: 'notify', value: '' }, cooldownMin: 5 } },
+  { label: 'Full charge → lock', rule: { name: 'Charge complete — lock phone', condition: { type: 'battery_high', value: 100 }, action: { type: 'key', value: 'lock' }, cooldownMin: 60 } },
+  { label: 'Overheating → screenshot', rule: { name: 'Thermal snapshot', condition: { type: 'battery_temp', value: 42 }, action: { type: 'screenshot', value: '' }, cooldownMin: 10 } },
+  { label: 'Storage ≥ 90% warning', rule: { name: 'Storage almost full', condition: { type: 'storage_high', value: 90 }, action: { type: 'notify', value: '' }, cooldownMin: 240 } },
+  { label: 'Screen on → shell', rule: { name: 'Screen on — log battery', condition: { type: 'screen_on', value: 0 }, action: { type: 'shell', value: 'dumpsys battery | head -3' }, cooldownMin: 5 } },
+];
+
+function ruleConditionText(rule, meta) {
+  const m = (meta.conditions || {})[rule.condition && rule.condition.type];
+  if (!m) return (rule.condition && rule.condition.type) || '—';
+  return m.value ? `${m.label} ${rule.condition.value}${m.unit || ''}` : m.label;
+}
+
+function ruleActionText(rule, meta) {
+  const m = (meta.actions || {})[rule.action && rule.action.type];
+  if (!m) return (rule.action && rule.action.type) || '—';
+  const v = rule.action && rule.action.value ? ` “${rule.action.value}”` : '';
+  return `${m.label}${v}`;
+}
+
+function fmtAgo(ts) {
+  if (!ts) return 'never';
+  const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (s < 60) return `${s}s ago`;
+  if (s < 3600) return `${Math.round(s / 60)}m ago`;
+  return `${Math.round(s / 3600)}h ago`;
+}
+
+async function loadAutomations() {
+  const el = $('#autoRules');
+  try {
+    const [rules, meta] = await Promise.all([
+      ac.automations.list(),
+      state.autoMeta ? Promise.resolve(state.autoMeta) : ac.automations.meta(),
+    ]);
+    state.automations = Array.isArray(rules) ? rules : [];
+    state.autoMeta = meta;
+  } catch (e) {
+    if (el && !state.automations.length) el.innerHTML = `<div class="placeholder small">${esc(errMsg(e))}</div>`;
+    return;
+  }
+  renderAutomations();
+  await refreshAudit();
+}
+
+async function refreshAudit() {
+  try { state.audit = await ac.audit.list(); } catch (_) { state.audit = state.audit || []; }
+  renderAudit();
+}
+
+function renderAutomations() {
+  const el = $('#autoRules'); if (!el) return;
+  const meta = state.autoMeta || { conditions: {}, actions: {} };
+  const rules = state.automations || [];
+  const count = $('#autoCount'); if (count) count.textContent = String(rules.length);
+  setBadgePill($('#autoEnginePill'), state.current ? 'engine active · 15 s' : 'no device linked', !!state.current);
+  if (!rules.length) {
+    el.innerHTML = '<div class="placeholder small">No automation rules yet. Click “＋ New rule” — e.g. notify when battery drops below 20%, save a screenshot when the phone overheats, or lock it at 100% charge.</div>';
+    return;
+  }
+  el.innerHTML = rules.map((r) => `
+    <div class="auto-rule ${r.enabled ? '' : 'off'}" data-id="${esc(r.id)}">
+      <label class="switch" title="${r.enabled ? 'Disable rule' : 'Enable rule'}">
+        <input type="checkbox" data-auto="toggle" ${r.enabled ? 'checked' : ''} />
+        <span class="sw-track"><span class="sw-knob"></span></span>
+      </label>
+      <div class="auto-rule-main">
+        <div class="auto-name">${esc(r.name)} ${r.enabled ? '<span class="pill green">enabled</span>' : '<span class="pill gray">paused</span>'}</div>
+        <div class="auto-flow"><b>IF</b> ${esc(ruleConditionText(r, meta))} <span class="arrow">→</span> <b>THEN</b> ${esc(ruleActionText(r, meta))}</div>
+        <div class="auto-meta">cooldown ${Number(r.cooldownMin) || 0} min · last fired ${fmtAgo(r.lastFired)}</div>
+      </div>
+      <div class="auto-actions">
+        <button class="small-btn" data-auto="run" title="Run this rule now">▶ Run</button>
+        <button class="small-btn" data-auto="edit">Edit</button>
+        <button class="small-btn danger" data-auto="delete">Delete</button>
+      </div>
+    </div>`).join('');
+}
+
+function renderAudit() {
+  const el = $('#auditLog'); if (!el) return;
+  const list = state.audit || [];
+  if (!list.length) { el.innerHTML = '<div class="placeholder small">No activity recorded yet.</div>'; return; }
+  el.innerHTML = list.slice(0, 160).map((a) => `
+    <div class="log-item ${a.ok === false ? 'bad' : ''}">
+      <span class="log-time">${new Date(a.ts).toLocaleString([], { month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span>
+      <span class="pill blue" style="flex:none;">${esc(a.kind || 'general')}</span>
+      <span class="log-msg">${esc(a.message)}</span>
+    </div>`).join('');
+}
+
+function openRuleModal(existing) {
+  const meta = state.autoMeta || { conditions: {}, actions: {} };
+  const condKeys = Object.keys(meta.conditions || {});
+  const actKeys = Object.keys(meta.actions || {});
+  if (!condKeys.length || !actKeys.length) { toast('Automation metadata not loaded yet', 'error'); return; }
+  const base = existing ? JSON.parse(JSON.stringify(existing)) : {
+    name: '',
+    condition: { type: condKeys[0], value: meta.conditions[condKeys[0]].def },
+    action: { type: actKeys[0], value: meta.actions[actKeys[0]].def },
+    cooldownMin: 15,
+  };
+  const ov = document.createElement('div');
+  ov.className = 'modal-overlay';
+  ov.innerHTML = `<div class="modal wide" style="width:min(640px, calc(100vw - 40px));">
+    <h3>${existing ? 'Edit' : 'New'} automation rule</h3>
+    <div class="tpl-row" id="tplRow">
+      <span class="muted">Templates:</span>
+      ${RULE_TEMPLATES.map((t, i) => `<button type="button" class="small-btn" data-tpl="${i}">${esc(t.label)}</button>`).join('')}
+    </div>
+    <div class="form-grid">
+      <label class="field full">Rule name
+        <input id="rName" placeholder="e.g. Low battery alert" value="${esc(base.name || '')}" spellcheck="false" />
+      </label>
+      <label class="field">IF condition
+        <select id="rCond">${condKeys.map((k) => `<option value="${esc(k)}" ${k === base.condition.type ? 'selected' : ''}>${esc(meta.conditions[k].label)}</option>`).join('')}</select>
+      </label>
+      <label class="field" id="rCondValWrap"><span id="rCondValLabel">Threshold</span>
+        <input id="rCondVal" type="number" step="any" value="${esc(base.condition.value ?? '')}" />
+      </label>
+      <label class="field">THEN action
+        <select id="rAct">${actKeys.map((k) => `<option value="${esc(k)}" ${k === base.action.type ? 'selected' : ''}>${esc(meta.actions[k].label)}</option>`).join('')}</select>
+      </label>
+      <label class="field" id="rActValWrap"><span>Action value</span>
+        <input id="rActVal" value="${esc(base.action.value ?? '')}" spellcheck="false" />
+      </label>
+      <label class="field">Cooldown (minutes)
+        <input id="rCool" type="number" min="0" max="1440" step="1" value="${esc(base.cooldownMin ?? 15)}" />
+      </label>
+      <div class="field" style="justify-content:flex-end;"><span class="muted small">The desktop engine evaluates rules every 15 s while Android Commander is open.</span></div>
+    </div>
+    <div class="modal-actions">
+      <button type="button" id="rCancel">Cancel</button>
+      <button type="button" id="rSave" class="primary">${existing ? 'Save changes' : 'Create rule'}</button>
+    </div>
+  </div>`;
+  document.body.appendChild(ov);
+
+  const $r = (sel) => $(sel, ov);
+  const condSel = $r('#rCond'), actSel = $r('#rAct');
+  const condVal = $r('#rCondVal'), actVal = $r('#rActVal');
+  const condWrap = $r('#rCondValWrap'), actWrap = $r('#rActValWrap');
+  const condLabel = $r('#rCondValLabel');
+
+  const syncCond = (keepValue) => {
+    const m = meta.conditions[condSel.value];
+    if (!m) return;
+    condWrap.style.visibility = m.value ? 'visible' : 'hidden';
+    condLabel.textContent = `Threshold${m.unit ? ` (${m.unit})` : ''}`;
+    condVal.disabled = !m.value;
+    if (!m.value) { condVal.value = ''; return; }
+    if (!keepValue) condVal.value = m.def;
+  };
+  const syncAct = (keepValue) => {
+    const m = meta.actions[actSel.value];
+    if (!m) return;
+    actWrap.style.visibility = m.value ? 'visible' : 'hidden';
+    actVal.disabled = !m.value;
+    if (!m.value) { actVal.value = ''; actVal.placeholder = ''; return; }
+    const hints = {
+      key: 'lock / sleep / wakeup / home / back / power / appswitch',
+      url: 'https://example.com',
+      shell: 'e.g. dumpsys battery | head -3',
+    };
+    actVal.placeholder = hints[actSel.value] || '';
+    if (!keepValue) actVal.value = m.def || '';
+  };
+  const applyRuleToForm = (r) => {
+    $r('#rName').value = r.name || '';
+    if (r.condition && meta.conditions[r.condition.type]) condSel.value = r.condition.type;
+    syncCond(true);
+    if (r.condition && meta.conditions[condSel.value] && meta.conditions[condSel.value].value) condVal.value = r.condition.value ?? meta.conditions[condSel.value].def;
+    if (r.action && meta.actions[r.action.type]) actSel.value = r.action.type;
+    syncAct(true);
+    if (r.action && meta.actions[actSel.value] && meta.actions[actSel.value].value) actVal.value = r.action.value ?? meta.actions[actSel.value].def;
+    $r('#rCool').value = r.cooldownMin ?? 15;
+  };
+
+  condSel.addEventListener('change', () => syncCond(false));
+  actSel.addEventListener('change', () => syncAct(false));
+  $r('#tplRow').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-tpl]');
+    if (!b) return;
+    const tpl = RULE_TEMPLATES[Number(b.dataset.tpl)];
+    if (tpl) applyRuleToForm(tpl.rule);
+  });
+  syncCond(true); syncAct(true);
+  if (existing) applyRuleToForm(existing);
+
+  const close = () => ov.remove();
+  $r('#rCancel').onclick = close;
+  ov.addEventListener('mousedown', (e) => { if (e.target === ov) close(); });
+  ov.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+
+  $r('#rSave').onclick = async () => {
+    const condType = condSel.value, actType = actSel.value;
+    const cm = meta.conditions[condType], am = meta.actions[actType];
+    const payload = {
+      id: existing ? existing.id : undefined,
+      name: ($r('#rName').value || '').trim() || `${cm.label}${cm.value ? ' ' + condVal.value : ''} → ${am.label}`,
+      enabled: existing ? existing.enabled !== false : true,
+      condition: { type: condType, value: cm.value ? Number(condVal.value) : 0 },
+      action: { type: actType, value: am.value ? String(actVal.value || '').trim() : '' },
+      cooldownMin: Math.max(0, Math.min(1440, Number($r('#rCool').value) || 0)),
+    };
+    if (cm.value && Number.isNaN(payload.condition.value)) { toast('Condition threshold must be a number', 'error'); return; }
+    if (actType === 'shell' && !payload.action.value) { toast('Enter a shell command for the action', 'error'); return; }
+    if (actType === 'url' && !payload.action.value) { toast('Enter a URL for the action', 'error'); return; }
+    if (actType === 'key') {
+      const allowed = ['lock', 'sleep', 'wakeup', 'home', 'back', 'power', 'appswitch', 'notification', 'volumeup', 'volumedown', 'mute', 'playpause'];
+      const k = payload.action.value.toLowerCase();
+      if (!allowed.includes(k)) { toast(`Unknown key "${payload.action.value}" — try lock, wakeup, home, back, power…`, 'error'); return; }
+      payload.action.value = k;
+    }
+    const btn = $r('#rSave');
+    btn.disabled = true;
+    try {
+      await ac.automations.save(payload);
+      close();
+      toast(existing ? 'Rule updated' : 'Rule created', 'ok');
+      await loadAutomations();
+    } catch (e) {
+      btn.disabled = false;
+      toast(errMsg(e), 'error');
+    }
+  };
+  requestAnimationFrame(() => $r('#rName').focus());
+}
+
+function bindAutomations() {
+  const newBtn = $('#btnAutoNew');
+  if (newBtn) newBtn.addEventListener('click', async () => {
+    try {
+      if (!state.autoMeta) state.autoMeta = await ac.automations.meta();
+      openRuleModal(null);
+    } catch (e) { toast(errMsg(e), 'error'); }
+  });
+
+  const list = $('#autoRules');
+  if (list) {
+    list.addEventListener('change', async (e) => {
+      const chk = e.target.closest('input[data-auto="toggle"]');
+      if (!chk) return;
+      const row = chk.closest('.auto-rule');
+      if (!row) return;
+      try {
+        await ac.automations.toggle(row.dataset.id, chk.checked);
+        await loadAutomations();
+      } catch (err) { toast(errMsg(err), 'error'); }
+    });
+    list.addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-auto]');
+      if (!btn) return;
+      const row = btn.closest('.auto-rule');
+      if (!row) return;
+      const id = row.dataset.id;
+      const rule = (state.automations || []).find((r) => r.id === id);
+      if (!rule) return;
+      const action = btn.dataset.auto;
+      try {
+        if (action === 'edit') {
+          if (!state.autoMeta) state.autoMeta = await ac.automations.meta();
+          openRuleModal(rule);
+        } else if (action === 'delete') {
+          if (!confirm(`Delete automation "${rule.name}"?`)) return;
+          await ac.automations.remove(id);
+          toast('Rule deleted', 'ok');
+          await loadAutomations();
+        } else if (action === 'run') {
+          if (!needDevice()) return;
+          btn.disabled = true;
+          const r = await ac.automations.run(id);
+          toast(r.ok ? `⚡ ${rule.name}: ${r.detail}` : `Rule failed: ${r.detail}`, r.ok ? 'ok' : 'error');
+          await loadAutomations();
+        }
+      } catch (err) {
+        toast(errMsg(err), 'error');
+        if (action === 'run') btn.disabled = false;
+      }
+    });
+  }
+
+  const auditRefresh = $('#btnAuditRefresh');
+  if (auditRefresh) auditRefresh.addEventListener('click', () => refreshAudit().catch(() => {}));
+  const auditClear = $('#btnAuditClear');
+  if (auditClear) auditClear.addEventListener('click', async () => {
+    try { await ac.audit.clear(); state.audit = []; renderAudit(); toast('Audit log cleared', 'ok'); }
+    catch (e) { toast(errMsg(e), 'error'); }
+  });
+
+  ac.onAutomationFired((d) => {
+    if (!d) return;
+    toast(`⚡ ${(d.rule && d.rule.name) || 'Automation'}: ${d.detail || ''}`, d.ok ? 'ok' : 'error');
+    if (state.activeTab === 'automate') loadAutomations().catch(() => {});
+  });
+}
+
+// -------------------------------------------------- LAN scanner (Argo-inspired) ---
+
+async function initNetwork() {
+  try {
+    state.netInfo = await ac.network.info();
+  } catch (_) { state.netInfo = state.netInfo || []; }
+  renderNetCards();
+  if (state.lan) renderLan();
+}
+
+function renderNetCards() {
+  const el = $('#netCards'); if (!el) return;
+  const infos = state.netInfo || [];
+  const localEl = $('#netLocal');
+  if (localEl) localEl.textContent = infos.length ? `${infos[0].ip} · ${infos[0].name}` : 'no LAN interface';
+  let html = infos.map((i) => `
+    <div class="net-card">
+      <div class="nc-name">${esc(i.name)}</div>
+      <div class="nc-ip">${esc(i.ip)}</div>
+      <div class="nc-sub">mask ${esc(i.netmask || '—')}${i.mac ? ` · ${esc(i.mac)}` : ''}</div>
+    </div>`).join('');
+  if (state.lan && Array.isArray(state.lan.hosts)) {
+    const candidates = state.lan.hosts.filter((h) => h.ports.includes(5555) || h.ports.includes(8765)).length;
+    html += `<div class="net-card">
+      <div class="nc-name">Last scan</div>
+      <div class="nc-ip">${state.lan.hosts.length} host${state.lan.hosts.length === 1 ? '' : 's'}</div>
+      <div class="nc-sub">${candidates} ADB / agent candidate${candidates === 1 ? '' : 's'} · ${new Date(state.lan.scannedAt).toLocaleTimeString()}</div>
+    </div>`;
+  }
+  el.innerHTML = html || '<div class="net-card"><div class="nc-name">Interfaces</div><div class="nc-ip">—</div><div class="nc-sub">Connect this PC to Wi-Fi / Ethernet and rescan.</div></div>';
+}
+
+function renderLan() {
+  const tbody = $('#netTable tbody'); if (!tbody) return;
+  const hosts = (state.lan && state.lan.hosts) || [];
+  if (!hosts.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="muted">No hosts responded on the local /24.</td></tr>';
+    return;
+  }
+  const labelFor = { 5555: 'ADB', 8765: 'Agent', 80: 'Web', 443: 'HTTPS', 8080: 'Web', 22: 'SSH' };
+  tbody.innerHTML = hosts.map((h) => `
+    <tr>
+      <td class="mono">${esc(h.ip)}${h.self ? ' <span class="pill gray">this PC</span>' : ''}</td>
+      <td>${esc(h.hostname || '—')}</td>
+      <td class="mono small muted">${esc(h.mac || '—')}</td>
+      <td>${h.ports.length ? h.ports.map((p) => `<span class="pill ${p === 5555 || p === 8765 ? 'green' : 'blue'}" style="margin-right:4px;">${esc(labelFor[p] || 'Port')} ${p}</span>`).join('') : '<span class="muted small">none open</span>'}</td>
+      <td class="actions">
+        <button class="small-btn" data-net="ping" data-ip="${esc(h.ip)}">Ping</button>
+        ${h.ports.includes(5555) ? `<button class="small-btn" data-net="adb" data-ip="${esc(h.ip)}">ADB connect</button>` : ''}
+        ${h.ports.includes(8765) ? `<button class="small-btn" data-net="agent" data-ip="${esc(h.ip)}">Agent :8765</button>` : ''}
+      </td>
+    </tr>`).join('');
+}
+
+function bindNetwork() {
+  const scanBtn = $('#btnNetScan');
+  const tbody = $('#netTable tbody');
+  const btnHtml = scanBtn ? scanBtn.innerHTML : '';
+  if (scanBtn) scanBtn.addEventListener('click', async () => {
+    if (state.netScanning) return;
+    state.netScanning = true;
+    scanBtn.disabled = true;
+    scanBtn.textContent = '◌ Scanning /24…';
+    if (tbody) tbody.innerHTML = '<tr><td colspan="5" class="muted">Pinging 254 addresses on the local subnet in parallel, then probing ARP / DNS / ports…</td></tr>';
+    try {
+      state.lan = await ac.network.scan();
+      try { state.netInfo = await ac.network.info(); } catch (_) {}
+      renderNetCards();
+      renderLan();
+      toast(`LAN scan complete — ${state.lan.hosts.length} host(s) responded`, 'ok');
+    } catch (e) {
+      toast(errMsg(e), 'error');
+      if (tbody) tbody.innerHTML = '<tr><td colspan="5" class="muted">Scan failed.</td></tr>';
+    } finally {
+      state.netScanning = false;
+      scanBtn.disabled = false;
+      scanBtn.innerHTML = btnHtml;
+    }
+  });
+  if (tbody) tbody.addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-net]');
+    if (!btn) return;
+    const { net, ip } = btn.dataset;
+    try {
+      if (net === 'ping') {
+        btn.disabled = true;
+        const r = await ac.network.ping(ip);
+        toast(r.ok ? `${ip} replied${r.ms != null ? ` in ${r.ms} ms` : ''}` : `${ip} did not respond`, r.ok ? 'ok' : 'error');
+        btn.disabled = false;
+      } else if (net === 'adb') {
+        btn.disabled = true;
+        const out = await ac.devices.connect(`${ip}:5555`);
+        const text = `${out.stdout || ''}${out.stderr || ''}`.trim();
+        toast(text || `ADB connect ${ip}:5555 sent`, /connected to|already connected/i.test(text) ? 'ok' : 'error');
+        await refreshDevices(true);
+        btn.disabled = false;
+      } else if (net === 'agent') {
+        await ac.openExternal(`http://${ip}:8765/ping`);
+      }
+    } catch (err) {
+      toast(errMsg(err), 'error');
+      if (btn) btn.disabled = false;
+    }
+  });
+}
+
 // ------------------------------------------------------------------ palette ---
 
 function paletteActions() {
@@ -1086,6 +1949,9 @@ function paletteActions() {
     { group: 'Navigate', ic: '◉', label: 'Notifications', hint: '5', run: () => switchTab('notifications') },
     { group: 'Navigate', ic: '›_', label: 'Shell & Logcat', hint: '6', run: () => switchTab('shell') },
     { group: 'Navigate', ic: '⚙', label: 'Tools & Companion Agent', hint: '7', run: () => switchTab('tools') },
+    { group: 'Navigate', ic: '◐', label: 'Device controls', hint: '8', run: () => switchTab('controls') },
+    { group: 'Navigate', ic: '⚡', label: 'Smart automations', hint: '9', run: () => switchTab('automate') },
+    { group: 'Navigate', ic: '⌁', label: 'LAN scanner', hint: '0', run: () => switchTab('network') },
     { group: 'Device', ic: '↻', label: 'Refresh devices', run: () => refreshDevices() },
     { group: 'Device', ic: '＋', label: 'Show / hide link device panel', run: () => $('#toggleConnect').click() },
     { group: 'Device', ic: '◎', label: 'Refresh tracking snapshot', run: () => refreshTrack() },
@@ -1094,6 +1960,17 @@ function paletteActions() {
     { group: 'Mirror', ic: state.mirroring ? '■' : '▶', label: state.mirroring ? 'Stop mirror' : 'Start mirror', run: () => (state.mirroring ? stopMirror() : (switchTab('mirror'), startMirror())) },
     { group: 'Mirror', ic: '⤢', label: 'Toggle fullscreen stage', hint: 'Esc', run: () => { switchTab('mirror'); toggleStageFull(); } },
     { group: 'Mirror', ic: '◉', label: 'Take screenshot to PC', run: () => { switchTab('tools'); $('#btnScreenshot').click(); } },
+    { group: 'Controls', ic: '◐', label: 'Read device controls from phone', run: () => switchTab('controls') },
+    { group: 'Controls', ic: '☾', label: 'Lock phone screen', run: () => { if (!none()) return; return ac.input.key('sleep').then(() => toast('Screen locked', 'ok')); } },
+    { group: 'Controls', ic: '☀', label: 'Wake phone screen', run: () => { if (!none()) return; return ac.input.key('wakeup').then(() => toast('Wake sent', 'ok')); } },
+    { group: 'Automations', ic: '⚡', label: 'New automation rule', run: () => { switchTab('automate'); $('#btnAutoNew').click(); } },
+    { group: 'Automations', ic: '⌫', label: 'Clear telemetry history', run: async () => {
+      if (!none()) return;
+      await ac.history.clear(); state.history = { samples: [], locations: [] };
+      toast('Telemetry history cleared', 'ok');
+      if (state.activeTab === 'track') await refreshTrack();
+    } },
+    { group: 'Network', ic: '◎', label: 'Scan local network (LAN)', run: () => { switchTab('network'); $('#btnNetScan').click(); } },
     { group: 'Logcat', ic: state.logcatLive ? '■' : '●', label: state.logcatLive ? 'Stop live logcat' : 'Start live logcat', run: () => { switchTab('shell'); $('#btnLogcatLive').click(); } },
     { group: 'Logcat', ic: '↧', label: 'Dump logcat', run: () => { switchTab('shell'); $('#btnLogcatDump').click(); } },
     { group: 'Logcat', ic: '⌫', label: 'Clear logcat output', run: () => { switchTab('shell'); $('#btnLogcatClear').click(); } },
@@ -1193,8 +2070,9 @@ function bindPalette() {
     }
     const tag = (e.target && e.target.tagName ? e.target.tagName : '').toLowerCase();
     const typing = tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target && e.target.isContentEditable);
-    if (!typing && !state.paletteOpen && !mod && !e.altKey && /^[1-7]$/.test(e.key)) {
-      switchTab(TABS[Number(e.key) - 1]);
+    if (!typing && !state.paletteOpen && !mod && !e.altKey && /^[0-9]$/.test(e.key)) {
+      const idx = e.key === '0' ? 9 : Number(e.key) - 1;
+      if (TABS[idx]) switchTab(TABS[idx]);
     }
   });
 }
@@ -1220,9 +2098,21 @@ async function init() {
   bindFiles();
   bindShell();
   bindTools();
+  bindControls();
+  bindAutomations();
+  bindNetwork();
   bindPalette();
   updateClock();
   setInterval(updateClock, 1000);
+
+  const notifList = $('#notifList');
+  if (notifList) notifList.addEventListener('click', async (e) => {
+    const chip = e.target.closest('.otp-chip');
+    if (!chip) return;
+    const code = chip.dataset.otp;
+    const ok = await copyText(code);
+    toast(ok ? `Copied code ${code} to clipboard` : `Could not copy — code is ${code}`, ok ? 'ok' : 'error');
+  });
 
   $('#nav').addEventListener('click', (e) => {
     const b = e.target.closest('button[data-tab]');

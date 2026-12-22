@@ -41,6 +41,7 @@ contextBridge.exposeInMainWorld('ac', {
     forceStop: (pkg) => invoke('apps:forceStop', { pkg }),
     clear: (pkg) => invoke('apps:clear', { pkg }),
     details: (pkg) => invoke('apps:details', { pkg }),
+    pullApk: (pkg) => invoke('apps:pullApk', { pkg }),
   },
 
   files: {
@@ -49,9 +50,45 @@ contextBridge.exposeInMainWorld('ac', {
     push: (remoteDir) => invoke('files:push', { remoteDir }),
     mkdir: (remote) => invoke('files:mkdir', { remote }),
     delete: (remote) => invoke('files:delete', { remote }),
+    readText: (remote) => invoke('files:readText', { remote }),
+    writeText: (remote, text) => invoke('files:writeText', { remote, text }),
   },
 
   notifications: () => invoke('notifications:list'),
+
+  // ---- Argo-inspired additions ----
+  controls: {
+    get: () => invoke('controls:get'),
+    set: (key, value) => invoke('controls:set', { key, value }),
+  },
+
+  history: {
+    get: () => invoke('history:get'),
+    clear: () => invoke('history:clear'),
+  },
+
+  automations: {
+    list: () => invoke('automations:list'),
+    meta: () => invoke('automations:meta'),
+    save: (rule) => invoke('automations:save', { rule }),
+    remove: (id) => invoke('automations:delete', { id }),
+    toggle: (id, enabled) => invoke('automations:toggle', { id, enabled }),
+    run: (id) => invoke('automations:run', { id }),
+  },
+
+  audit: {
+    list: () => invoke('audit:list'),
+    clear: () => invoke('audit:clear'),
+  },
+
+  network: {
+    info: () => invoke('network:info'),
+    scan: () => invoke('network:scan'),
+    ping: (ip) => invoke('network:ping', { ip }),
+  },
+
+  openExternal: (url) => invoke('open:external', { url }),
+  onAutomationFired: (cb) => { const h = (_e, d) => cb(d); ipcRenderer.on('automation:fired', h); return () => ipcRenderer.removeListener('automation:fired', h); },
 
   agentApi: {
     status: () => invoke('agent:status'),

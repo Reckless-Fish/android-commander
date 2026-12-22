@@ -1,6 +1,6 @@
 {
   "name": "android-commander",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Desktop console for tracking and controlling an Android device over ADB (USB, Wi-Fi, remote relay)",
   "main": "main.js",
   "scripts": {

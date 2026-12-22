@@ -35,6 +35,9 @@
       <button data-tab="notifications"><i class="nav-ic">◉</i><span>Notifications</span><kbd>5</kbd></button>
       <button data-tab="shell"><i class="nav-ic">›_</i><span>Shell &amp; Logcat</span><kbd>6</kbd></button>
       <button data-tab="tools"><i class="nav-ic">⚙</i><span>Tools &amp; Agent</span><kbd>7</kbd></button>
+      <button data-tab="controls"><i class="nav-ic">◐</i><span>Controls</span><kbd>8</kbd></button>
+      <button data-tab="automate"><i class="nav-ic">⚡</i><span>Automations</span><kbd>9</kbd></button>
+      <button data-tab="network"><i class="nav-ic">⌁</i><span>LAN Scanner</span><kbd>0</kbd></button>
     </nav>
 
     <div class="side-foot">
@@ -371,6 +374,129 @@
           </div>
         </div>
       </section>
+
+      <!-- ========================= CONTROLS (Argo-inspired) ========================= -->
+      <section id="tab-controls" class="tab">
+        <div class="tab-head">
+          <h2><span class="hash">//</span> Device controls</h2>
+          <span class="spacer"></span>
+          <span class="muted small" id="ctlMeta">read from device</span>
+          <button id="btnControlsRefresh" class="btn">↻ Read from device</button>
+        </div>
+        <div class="tools-grid" id="controlsGrid">
+          <div class="card">
+            <div class="card-head"><h3>Display</h3><span class="badge off" id="ctlDisplayPill">—</span></div>
+            <div class="ctl-row"><span>Brightness</span><span class="mono" id="ctlBrightVal">—</span></div>
+            <input type="range" id="ctlBrightness" class="ctl-range" min="0" max="255" step="1" value="128" />
+            <div class="row wrap" style="margin:8px 0 12px;">
+              <label class="switch"><input type="checkbox" id="ctlAutoBright" /><span class="sw-track"><span class="sw-knob"></span></span> auto-brightness</label>
+            </div>
+            <div class="kv">
+              <div class="k">Screen timeout</div>
+              <div class="v"><select id="ctlTimeout" class="ctl-select">
+                <option value="15000">15 seconds</option><option value="30000">30 seconds</option>
+                <option value="60000">1 minute</option><option value="120000">2 minutes</option>
+                <option value="300000">5 minutes</option><option value="600000">10 minutes</option>
+                <option value="1800000">30 minutes</option>
+              </select></div>
+              <div class="k">Font scale</div>
+              <div class="v"><select id="ctlFont" class="ctl-select">
+                <option value="0.85">Small (0.85×)</option><option value="1">Default (1.0×)</option>
+                <option value="1.15">Large (1.15×)</option><option value="1.3">Largest (1.3×)</option>
+              </select></div>
+              <div class="k">Animations</div>
+              <div class="v"><select id="ctlAnim" class="ctl-select">
+                <option value="0.5">Fast (0.5×)</option><option value="1">Normal (1×)</option><option value="0">Off</option>
+              </select></div>
+              <div class="k">Auto-rotate</div>
+              <div class="v"><label class="switch"><input type="checkbox" id="ctlAutoRotate" /><span class="sw-track"><span class="sw-knob"></span></span> rotation unlocked</label></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h3>Connectivity</h3><span class="badge off" id="ctlConnPill">—</span></div>
+            <div class="ctl-toggles">
+              <label class="switch"><input type="checkbox" id="ctlWifi" /><span class="sw-track"><span class="sw-knob"></span></span> Wi-Fi</label>
+              <label class="switch"><input type="checkbox" id="ctlBluetooth" /><span class="sw-track"><span class="sw-knob"></span></span> Bluetooth</label>
+              <label class="switch"><input type="checkbox" id="ctlMobile" /><span class="sw-track"><span class="sw-knob"></span></span> Mobile data</label>
+              <label class="switch"><input type="checkbox" id="ctlAirplane" /><span class="sw-track"><span class="sw-knob"></span></span> Airplane mode</label>
+              <label class="switch"><input type="checkbox" id="ctlLocation" /><span class="sw-track"><span class="sw-knob"></span></span> Location</label>
+            </div>
+            <p class="muted small" style="margin-top:12px;">Radio toggles go through ADB shell (<code>svc</code> / <code>cmd</code>). Some OEM builds restrict a few of them; the state simply snaps back if the device refuses.</p>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h3>Quick commands</h3></div>
+            <div class="row wrap">
+              <button class="btn" data-ctlkey="sleep">Lock screen</button>
+              <button class="btn" data-ctlkey="wakeup">Wake</button>
+              <button class="btn" data-ctlkey="home">Home</button>
+              <button class="btn" data-ctlkey="back">Back</button>
+              <button class="btn" data-ctlkey="appswitch">Recents</button>
+              <button class="btn" data-ctlkey="notification">Shade</button>
+              <button class="btn" data-ctlkey="volumeup">Vol +</button>
+              <button class="btn" data-ctlkey="volumedown">Vol −</button>
+              <button class="btn" data-ctlkey="mute">Mute</button>
+              <button class="btn" data-ctlkey="playpause">Play / Pause</button>
+            </div>
+            <p class="muted small" style="margin-top:10px;">Input keys are injected with <code>adb shell input keyevent</code>.</p>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h3>Energy &amp; radios cheat-sheet</h3></div>
+            <div class="kv">
+              <div class="k">Animations off</div><div class="v">Snappier UI on budget devices</div>
+              <div class="k">Lower brightness</div><div class="v">Biggest display battery saver</div>
+              <div class="k">Airplane mode</div><div class="v">Kills Wi-Fi, Bluetooth &amp; cellular radios</div>
+              <div class="k">Location off</div><div class="v">Stops GPS polling by apps (agent GPS pauses too)</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========================= AUTOMATIONS (Argo-inspired) ========================= -->
+      <section id="tab-automate" class="tab">
+        <div class="tab-head">
+          <h2><span class="hash">//</span> Smart automations</h2>
+          <span class="spacer"></span>
+          <span class="badge off" id="autoEnginePill">engine idle</span>
+          <button id="btnAutoNew" class="btn primary">＋ New rule</button>
+        </div>
+        <div class="card" style="flex:none; margin-bottom:12px;">
+          <div class="card-head">
+            <h3>Rules <span class="pill blue" id="autoCount">0</span></h3>
+            <span class="muted small">IF condition → THEN action · evaluated every 15 s on the linked device · cooldown prevents spam</span>
+          </div>
+          <div id="autoRules" class="auto-list"><div class="placeholder small">Loading rules…</div></div>
+        </div>
+        <div class="card" style="flex:1; min-height:160px; display:flex; flex-direction:column;">
+          <div class="card-head">
+            <h3>Activity &amp; command audit</h3>
+            <span class="spacer"></span>
+            <button id="btnAuditRefresh" class="btn ghost small-btn">↻ Refresh</button>
+            <button id="btnAuditClear" class="btn ghost small-btn">Clear</button>
+          </div>
+          <div id="auditLog" class="log-list"><div class="placeholder small">No activity recorded yet.</div></div>
+        </div>
+      </section>
+
+      <!-- ========================= LAN SCANNER (Argo-inspired) ========================= -->
+      <section id="tab-network" class="tab">
+        <div class="tab-head">
+          <h2><span class="hash">//</span> LAN scanner &amp; ADB tools</h2>
+          <span class="spacer"></span>
+          <span class="mono muted small" id="netLocal">—</span>
+          <button id="btnNetScan" class="btn primary">◎ Scan LAN</button>
+        </div>
+        <div id="netCards" class="net-cards"></div>
+        <div class="table-wrap" style="min-height:140px;">
+          <table class="data-table" id="netTable">
+            <thead><tr><th>IP</th><th>Name</th><th>MAC</th><th>Open services</th><th class="right">Actions</th></tr></thead>
+            <tbody><tr><td colspan="5" class="muted">Press “Scan LAN” to sweep your local subnet for phones, PCs and routers…</td></tr></tbody>
+          </table>
+        </div>
+        <p class="muted small" style="margin:10px 0 0;">Sweeps the /24 around this PC's LAN address with parallel pings, then checks ARP, reverse DNS and common ports (ADB 5555, Companion Agent 8765, Web 80/443/8080, SSH 22).</p>
+      </section>
     </div>
 
     <footer class="statusline">
@@ -382,7 +508,7 @@
       <span class="spacer"></span>
       <span class="st-item" id="stSync">last sync —</span>
       <span class="sep">│</span>
-      <span class="st-item muted">Ctrl+K commands · 1–7 sections</span>
+      <span class="st-item muted">Ctrl+K commands · 1–9, 0 sections</span>
       <span class="cursor">▌</span>
     </footer>
   </main>

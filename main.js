@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Notification, shell: electronShell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { execFile, spawn } = require('child_process');
@@ -9,11 +9,18 @@ const { findAdb, adb, shell, run, listDevices, escapeInputText, KEYCODES, screen
 const device = require('./src/device');
 const agent = require('./src/agent');
 const { Mirror } = require('./src/mirror');
+const telemetry = require('./src/telemetry');
+const automations = require('./src/automations');
+const audit = require('./src/audit');
+const lan = require('./src/lanscan');
 
 let win = null;
 let currentSerial = null;
 let mirror = null;
 let mirrorSize = { width: 1080, height: 1920 };
+let engineTimer = null;
+let engineBusy = false;
+let lastTrackPointAt = 0;
 
 function createWindow() {
   win = new BrowserWindow({
@@ -58,6 +65,95 @@ async function deviceIp(serial) {
   return m ? m[1] : null;
 }
 
+// ------------------------------------------------ automation engine / audit ---
+
+async function captureScreenshot(serial) {
+  const dir = path.join(app.getPath('pictures'), 'Android Commander');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `shot-${Date.now()}.png`);
+  const { stdout } = await adb(['-s', serial, 'exec-out', 'screencap', '-p'], { buffer: true, timeout: 20000 });
+  fs.writeFileSync(file, stdout);
+  return { file, bytes: stdout.length };
+}
+
+async function runAutomationAction(serial, rule, snap) {
+  const action = (rule && rule.action) || {};
+  let detail = '';
+  let ok = true;
+  try {
+    if (action.type === 'notify') {
+      const bat = (snap && snap.battery) || {};
+      const bits = [];
+      if (bat.level != null) bits.push(`Battery ${bat.level}%`);
+      if (bat.temperature != null) bits.push(`${bat.temperature}°C`);
+      bits.push(`${rule.condition.type}${rule.condition.value ? ' ' + rule.condition.value : ''} matched`);
+      if (Notification.isSupported()) {
+        new Notification({ title: `Android Commander — ${rule.name}`, body: bits.join(' · ') }).show();
+      }
+      detail = 'Desktop notification shown';
+    } else if (action.type === 'screenshot') {
+      const shot = await captureScreenshot(serial);
+      detail = `Screenshot saved → ${shot.file}`;
+    } else if (action.type === 'key') {
+      const k = String(action.value || 'lock').toLowerCase().trim();
+      const code = KEYCODES[k] || (k === 'lock' ? KEYCODES.sleep : null);
+      if (!code) throw new Error(`Unknown key "${k}" (try lock, wakeup, home, back, power)`);
+      await shell(serial, `input keyevent ${code}`);
+      detail = `Key event sent: ${k}`;
+    } else if (action.type === 'url') {
+      const safe = /^[a-z][a-z0-9+.-]*:\/\//i.test(action.value || '') ? action.value : `https://${action.value || ''}`;
+      await shell(serial, `am start -a android.intent.action.VIEW -d '${String(safe).replace(/'/g, '')}'`);
+      detail = `Opened URL on device: ${safe}`;
+    } else if (action.type === 'shell') {
+      const cmd = String(action.value || '').trim();
+      if (!cmd) throw new Error('No shell command configured');
+      const out = await shell(serial, cmd, { timeout: 30000 });
+      detail = `Shell "${cmd}"${out.trim() ? ' → ' + out.trim().replace(/\s+/g, ' ').slice(0, 120) : ''}`;
+    } else {
+      throw new Error(`Unknown action type: ${action.type}`);
+    }
+  } catch (e) {
+    ok = false;
+    detail = `Action failed: ${e.message || e}`;
+  }
+  audit.add(serial, 'automation', `${rule.name} — ${detail}`, ok);
+  if (win && !win.isDestroyed()) win.webContents.send('automation:fired', { rule, ok, detail, ts: Date.now() });
+  return { ok, detail };
+}
+
+/** Background loop: samples telemetry (battery curve + GPS trail) and evaluates automation rules. */
+async function engineTick(force = false) {
+  if (engineBusy) return;
+  const serial = currentSerial;
+  if (!serial) return;
+  engineBusy = true;
+  try {
+    const snap = await device.snapshot(serial);
+    // A disconnected device yields an empty snapshot (no battery level) — skip the tick.
+    if (!snap || !snap.battery || snap.battery.level == null) return;
+    const p = await agent.ping(serial);
+    snap.agent = p && p.ok ? p : null;
+    if (snap.agent) {
+      const loc = await agent.location(serial);
+      if (loc && loc.ok) {
+        snap.location = {
+          lat: loc.lat, lon: loc.lon, accuracy: loc.accuracy,
+          provider: loc.provider, ageMs: loc.ageMs, source: 'Companion Agent (device GPS/network)',
+        };
+        telemetry.recordLocation(serial, snap.location);
+      }
+    }
+    const now = Date.now();
+    if (force || now - lastTrackPointAt > 12000) {
+      lastTrackPointAt = now;
+      telemetry.recordSample(serial, snap);
+    }
+    const fired = automations.evaluate(snap);
+    for (const rule of fired) await runAutomationAction(serial, rule, snap);
+  } catch (_) { /* device may have disconnected mid-poll */ }
+  finally { engineBusy = false; }
+}
+
 // ------------------------------------------------------------------- IPC ---
 
 function registerIpc() {
@@ -76,7 +172,10 @@ function registerIpc() {
     }
     if (!currentSerial) {
       const first = devices.find((d) => d.state === 'device');
-      if (first) currentSerial = first.serial;
+      if (first) {
+        currentSerial = first.serial;
+        engineTick(true).catch(() => {});
+      }
     }
     agent.bind(currentSerial).catch(() => {});
     return { devices, current: currentSerial };
@@ -86,16 +185,21 @@ function registerIpc() {
     if (serial !== currentSerial) { stopMirror(); stopLogcat(); }
     currentSerial = serial;
     agent.bind(currentSerial).catch(() => {});
+    engineTick(true).catch(() => {});
     return { current: currentSerial };
   });
 
   ipcMain.handle('devices:connect', async (_e, { address }) => {
     const target = String(address || '').trim();
     if (!target) throw new Error('Enter ip:port (e.g. 192.168.1.42:5555)');
+    let out;
     if (/^\d{1,3}(\.\d{1,3}){3}$/.test(target)) {
-      return run(null, ['connect', `${target}:5555`], { timeout: 25000 });
+      out = await run(null, ['connect', `${target}:5555`], { timeout: 25000 });
+    } else {
+      out = await run(null, ['connect', target], { timeout: 25000 });
     }
-    return run(null, ['connect', target], { timeout: 25000 });
+    audit.add(null, 'device', `ADB connect ${target}`, /connected to/i.test(out.stdout + out.stderr));
+    return out;
   });
 
   ipcMain.handle('devices:disconnect', async (_e, { address }) => {
@@ -106,7 +210,9 @@ function registerIpc() {
   ipcMain.handle('devices:pair', async (_e, { address, code }) => {
     const target = String(address || '').trim();
     if (!target || !code) throw new Error('Pair address and pairing code are required');
-    return run(null, ['pair', target, String(code).trim()], { timeout: 30000 });
+    const out = await run(null, ['pair', target, String(code).trim()], { timeout: 30000 });
+    audit.add(null, 'device', `ADB pair ${target}`, /Successfully paired/i.test(out.stdout + out.stderr));
+    return out;
   });
 
   ipcMain.handle('devices:enableWifi', async () => {
@@ -116,6 +222,7 @@ function registerIpc() {
     const tcp = await run(serial, ['tcpip', '5555'], { timeout: 20000 });
     await new Promise((r) => setTimeout(r, 1200));
     const conn = await run(null, ['connect', `${ip}:5555`], { timeout: 20000 });
+    audit.add(serial, 'device', `Enabled Wi-Fi ADB at ${ip}:5555`);
     return { ip, port: 5555, tcpip: tcp.stdout + tcp.stderr, connect: conn.stdout + conn.stderr };
   });
 
@@ -209,6 +316,11 @@ function registerIpc() {
         snap.locationError = loc.error;
       }
     }
+    // Every manual snapshot also feeds the 24h history (rate-limited inside telemetry).
+    if (snap.battery && snap.battery.level != null) {
+      telemetry.recordSample(s, snap);
+      if (snap.location) telemetry.recordLocation(s, snap.location);
+    }
     return snap;
   });
 
@@ -252,13 +364,33 @@ function registerIpc() {
     });
     if (res.canceled || !res.filePaths[0]) return { canceled: true };
     const out = await run(s, ['install', '-r', '-d', res.filePaths[0]], { timeout: 180000 });
+    audit.add(s, 'apps', `Installed APK ${path.basename(res.filePaths[0])}`, out.code === 0);
     return { canceled: false, output: out.stdout + out.stderr, code: out.code };
   });
 
   ipcMain.handle('apps:uninstall', async (_e, { pkg }) => {
     const s = requireSerial();
     const out = await run(s, ['uninstall', pkg], { timeout: 60000 });
+    audit.add(s, 'apps', `Uninstalled ${pkg}`, out.code === 0);
     return { output: out.stdout + out.stderr, code: out.code };
+  });
+
+  ipcMain.handle('apps:pullApk', async (_e, { pkg }) => {
+    const s = requireSerial();
+    const safePkg = String(pkg || '').trim();
+    if (!/^[a-zA-Z0-9_.]+$/.test(safePkg)) throw new Error('Invalid package name');
+    const out = await shell(s, `pm path ${safePkg}`);
+    const m = out.match(/package:(\S+)/);
+    if (!m) throw new Error(`APK path not found for ${safePkg}`);
+    const res = await dialog.showSaveDialog(win, {
+      title: 'Save APK from device',
+      defaultPath: path.join(app.getPath('downloads'), `${safePkg}.apk`),
+      filters: [{ name: 'Android package', extensions: ['apk'] }],
+    });
+    if (res.canceled || !res.filePath) return { canceled: true };
+    const pull = await run(s, ['pull', m[1], res.filePath], { timeout: 120000 });
+    audit.add(s, 'files', `Pulled APK ${safePkg} → ${res.filePath}`, pull.code === 0);
+    return { canceled: false, savedTo: res.filePath, output: pull.stdout + pull.stderr, code: pull.code };
   });
 
   ipcMain.handle('apps:launch', async (_e, { pkg }) => {
@@ -269,12 +401,16 @@ function registerIpc() {
 
   ipcMain.handle('apps:forceStop', async (_e, { pkg }) => {
     const s = requireSerial();
-    return shell(s, `am force-stop ${pkg}`);
+    const out = await shell(s, `am force-stop ${pkg}`);
+    audit.add(s, 'apps', `Force-stopped ${pkg}`);
+    return out;
   });
 
   ipcMain.handle('apps:clear', async (_e, { pkg }) => {
     const s = requireSerial();
-    return shell(s, `pm clear ${pkg}`);
+    const out = await shell(s, `pm clear ${pkg}`);
+    audit.add(s, 'apps', `Cleared app data ${pkg}`, /Success/i.test(out));
+    return out;
   });
 
   ipcMain.handle('apps:details', async (_e, { pkg }) => {
@@ -292,6 +428,7 @@ function registerIpc() {
     const res = await dialog.showSaveDialog(win, { title: 'Save file from device', defaultPath: path.join(app.getPath('downloads'), name) });
     if (res.canceled || !res.filePath) return { canceled: true };
     const out = await run(s, ['pull', remote, res.filePath], { timeout: 600000 });
+    audit.add(s, 'files', `Pulled ${remote}`, out.code === 0);
     return { canceled: false, savedTo: res.filePath, output: out.stdout + out.stderr, code: out.code };
   });
 
@@ -306,12 +443,15 @@ function registerIpc() {
       const out = await run(s, ['push', local, target], { timeout: 600000 });
       results.push({ local, target, output: out.stdout + out.stderr, code: out.code });
     }
+    audit.add(s, 'files', `Pushed ${results.length} file(s) → ${remoteDir || '/sdcard'}`, results.every((r) => r.code === 0));
     return { canceled: false, results };
   });
 
   ipcMain.handle('files:mkdir', async (_e, { remote }) => {
     const s = requireSerial();
-    return shell(s, `mkdir -p "${String(remote).replace(/"/g, '')}" 2>&1`);
+    const out = await shell(s, `mkdir -p "${String(remote).replace(/"/g, '')}" 2>&1`);
+    audit.add(s, 'files', `Created folder ${remote}`);
+    return out;
   });
 
   ipcMain.handle('files:delete', async (_e, { remote }) => {
@@ -323,7 +463,35 @@ function registerIpc() {
     });
     if (res.response !== 1) return { canceled: true };
     const out = await shell(s, `rm -rf "${String(remote).replace(/"/g, '')}" 2>&1`);
+    audit.add(s, 'files', `Deleted ${remote}`);
     return { canceled: false, output: out };
+  });
+
+  ipcMain.handle('files:readText', async (_e, { remote }) => {
+    const s = requireSerial();
+    const safe = String(remote || '');
+    if (!safe.startsWith('/')) throw new Error('Absolute path required');
+    const out = await run(s, ['exec-out', 'cat', safe], { buffer: true, timeout: 25000 });
+    const buf = Buffer.isBuffer(out.stdout) ? out.stdout : Buffer.from(out.stdout || '');
+    if (!buf.length && out.code !== 0) throw new Error(String(out.stderr || '').trim() || 'Could not read file');
+    if (buf.length > 512 * 1024) throw new Error('File is larger than 512 KB — download it with Pull instead.');
+    if (buf.includes(0)) throw new Error('Binary file — cannot edit as text.');
+    return { text: buf.toString('utf8'), size: buf.length };
+  });
+
+  ipcMain.handle('files:writeText', async (_e, { remote, text }) => {
+    const s = requireSerial();
+    const safe = String(remote || '');
+    if (!safe.startsWith('/')) throw new Error('Absolute path required');
+    const tmp = path.join(app.getPath('temp'), `ac-edit-${Date.now()}.txt`);
+    fs.writeFileSync(tmp, String(text ?? ''), 'utf8');
+    try {
+      const out = await run(s, ['push', tmp, safe], { timeout: 30000 });
+      audit.add(s, 'files', `Edited text file ${safe}`, out.code === 0);
+      return { output: out.stdout + out.stderr, code: out.code };
+    } finally {
+      try { fs.unlinkSync(tmp); } catch (_) {}
+    }
   });
 
   // ---- notifications ----
@@ -391,6 +559,7 @@ function registerIpc() {
     if (res.canceled || !res.filePath) return { canceled: true };
     const { stdout } = await adb(['-s', s, 'exec-out', 'screencap', '-p'], { buffer: true, timeout: 20000 });
     fs.writeFileSync(res.filePath, stdout);
+    audit.add(s, 'tools', `Screenshot saved → ${res.filePath}`);
     return { canceled: false, savedTo: res.filePath, bytes: stdout.length };
   });
 
@@ -404,7 +573,80 @@ function registerIpc() {
     const args = ['reboot'];
     if (mode && mode !== 'normal') args.push(mode);
     await run(s, args, { timeout: 15000 });
+    audit.add(s, 'tools', `Reboot (${mode || 'normal'})`);
     return { canceled: false };
+  });
+
+  // ---- device controls (Argo-inspired) ----
+  ipcMain.handle('controls:get', async () => device.readControls(requireSerial()));
+
+  ipcMain.handle('controls:set', async (_e, { key, value }) => {
+    const s = requireSerial();
+    const result = await device.applyControl(s, key, value);
+    audit.add(s, 'controls', `${key} → ${JSON.stringify(value)}`, true);
+    return result;
+  });
+
+  // ---- telemetry history (battery curve + GPS trail) ----
+  ipcMain.handle('history:get', async () => {
+    if (!currentSerial) return { samples: [], locations: [] };
+    return telemetry.get(currentSerial, 24);
+  });
+
+  ipcMain.handle('history:clear', async () => {
+    if (currentSerial) telemetry.clear(currentSerial);
+    return true;
+  });
+
+  // ---- smart automations ----
+  ipcMain.handle('automations:list', async () => automations.list());
+
+  ipcMain.handle('automations:meta', async () => ({
+    conditions: Object.fromEntries(Object.entries(automations.CONDITIONS).map(([k, v]) => [k, { label: v.label, unit: v.unit, value: v.value, def: v.def }])),
+    actions: Object.fromEntries(Object.entries(automations.ACTIONS).map(([k, v]) => [k, { label: v.label, value: v.value, def: v.def }])),
+  }));
+
+  ipcMain.handle('automations:save', async (_e, { rule }) => {
+    const saved = automations.upsert(rule);
+    audit.add(null, 'automation', `Saved rule "${saved.name}"`);
+    return saved;
+  });
+
+  ipcMain.handle('automations:delete', async (_e, { id }) => {
+    automations.remove(id);
+    return true;
+  });
+
+  ipcMain.handle('automations:toggle', async (_e, { id, enabled }) => automations.toggle(id, enabled));
+
+  ipcMain.handle('automations:run', async (_e, { id }) => {
+    const s = requireSerial();
+    const rule = automations.list().find((r) => r.id === id);
+    if (!rule) throw new Error('Rule not found');
+    const snap = await device.snapshot(s);
+    automations.touch(id);
+    return runAutomationAction(s, rule, snap);
+  });
+
+  // ---- command audit log ----
+  ipcMain.handle('audit:list', async () => audit.list());
+  ipcMain.handle('audit:clear', async () => { audit.clear(); return true; });
+
+  // ---- LAN scanner & helpers ----
+  ipcMain.handle('network:info', async () => lan.localInterfaces());
+  ipcMain.handle('network:scan', async () => {
+    const result = await lan.scan();
+    audit.add(null, 'network', `LAN scan on ${result.interface.ip} — ${result.hosts.length} host(s) responded`);
+    return result;
+  });
+  ipcMain.handle('network:ping', async (_e, { ip }) => lan.pingDetailed(ip));
+  ipcMain.handle('network:ports', async () => lan.PORT_LABELS);
+
+  ipcMain.handle('open:external', async (_e, { url }) => {
+    const target = String(url || '');
+    if (!/^https?:\/\//i.test(target)) throw new Error('Only http/https URLs can be opened');
+    await electronShell.openExternal(target);
+    return true;
   });
 }
 
@@ -413,8 +655,15 @@ function registerIpc() {
 app.whenReady().then(() => {
   registerIpc();
   createWindow();
+  // Argo-inspired background engine: telemetry sampling + automation rules (every 15s)
+  engineTimer = setInterval(() => { engineTick().catch(() => {}); }, 15000);
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 
 app.on('window-all-closed', () => { stopMirror(); stopLogcat(); if (process.platform !== 'darwin') app.quit(); });
-app.on('before-quit', () => { stopMirror(); stopLogcat(); });
+app.on('before-quit', () => {
+  stopMirror();
+  stopLogcat();
+  if (engineTimer) { clearInterval(engineTimer); engineTimer = null; }
+  try { telemetry.flush(); } catch (_) {}
+});
