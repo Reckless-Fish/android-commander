@@ -11,10 +11,27 @@ const WALKIE_AGENT_PORT = 8766;
 
 let boundSerial = null;
 let lastForwardAt = 0;
+// Direct mode: talk to the agent over the network with no ADB at all.
+// Set when the selected serial looks like agent:<host>:<port>.
+let direct = null;
+
+function parseDirect(serial) {
+  const rest = String(serial).slice('agent:'.length);
+  const idx = rest.lastIndexOf(':');
+  if (idx > 0) return { host: rest.slice(0, idx), port: Number(rest.slice(idx + 1)) || AGENT_PORT };
+  return { host: rest, port: AGENT_PORT };
+}
+
+/** Where agent traffic should go right now (direct host or adb-forwarded localhost). */
+function netEndpoint() {
+  if (direct) return { direct: true, host: direct.host, agentPort: direct.port, walkiePort: direct.port + 1 };
+  return { direct: false, host: '127.0.0.1', agentPort: LOCAL_PORT, walkiePort: WALKIE_LOCAL_PORT };
+}
 
 function httpGet(port, path, timeout, binary) {
   return new Promise((resolve) => {
-    const req = http.get({ host: '127.0.0.1', port, path, timeout }, (res) => {
+    const ep = direct ? { host: direct.host, port: direct.port } : { host: '127.0.0.1', port };
+    const req = http.get({ host: ep.host, port: ep.port, path, timeout }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => {
@@ -43,6 +60,12 @@ function qs(params) {
  * works over USB and Wi-Fi ADB alike. Switches cleanly when the device changes.
  */
 async function bind(serial) {
+  if (serial && String(serial).startsWith('agent:')) {
+    direct = parseDirect(serial);
+    boundSerial = serial;
+    return { direct: true, ...direct };
+  }
+  direct = null;
   if (serial !== boundSerial) {
     if (boundSerial) {
       try { await adb(['-s', boundSerial, 'forward', '--remove', `tcp:${LOCAL_PORT}`], { timeout: 5000 }); } catch (_) {}
@@ -171,7 +194,23 @@ async function launch(serial) {
   return ((r.stdout || '') + (r.stderr || '')).trim();
 }
 
+/** One-shot reachability check for a direct agent endpoint (no ADB involved). */
+function probe(host, port, timeout) {
+  return new Promise((resolve) => {
+    const req = http.get({ host, port, path: '/ping', timeout: timeout || 2500 }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch (_) { resolve(null); }
+      });
+    });
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+    req.on('error', () => resolve(null));
+  });
+}
+
 module.exports = {
   PKG, LOCAL_PORT, AGENT_PORT, WALKIE_LOCAL_PORT, WALKIE_AGENT_PORT,
   bind, ping, location, notifications, call, binary, setup, launch,
+  netEndpoint, probe,
 };

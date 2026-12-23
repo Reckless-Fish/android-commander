@@ -38,6 +38,11 @@ function findAdb() {
  * @returns {Promise<{stdout: string, stderr: string, code: number}>}
  */
 function adb(args, opts = {}) {
+  for (let i = 0; i < args.length - 1; i++) {
+    if (args[i] === '-s' && String(args[i + 1]).startsWith('agent:')) {
+      return Promise.reject(new Error('This action needs ADB. In agent-only mode you can use tracking, notifications, camera, walkie-talkie, SMS, contacts, calls, gallery and geofences. Reconnect over USB or Wi-Fi debugging for mirroring, shell, files and apps.'));
+    }
+  }
   const { timeout = 20000, buffer = false, maxBuffer = 256 * 1024 * 1024 } = opts;
   return new Promise((resolve, reject) => {
     execFile(

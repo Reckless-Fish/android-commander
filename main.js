@@ -22,6 +22,8 @@ const { Walkie } = require('./src/walkie');
 
 let win = null;
 let currentSerial = null;
+// Agent-only transport (no ADB): { host, port } to the phone's D-Argo agent.
+let directAgent = null;
 let mirror = null;
 let mirrorSize = { width: 1080, height: 1920 };
 let engineTimer = null;
@@ -407,6 +409,13 @@ function registerIpc() {
 
   ipcMain.handle('devices:list', async () => {
     const devices = await listDevices();
+    if (directAgent) {
+      devices.unshift({
+        serial: `agent:${directAgent.host}:${directAgent.port}`,
+        state: 'device', kind: 'agent',
+        model: 'D-Argo Agent', device: directAgent.host,
+      });
+    }
     if (currentSerial && !devices.some((d) => d.serial === currentSerial && d.state === 'device')) {
       currentSerial = null;
       stopMirror();
@@ -441,6 +450,27 @@ function registerIpc() {
     }
     audit.add(null, 'device', `ADB connect ${target}`, /connected to/i.test(out.stdout + out.stderr));
     return out;
+  });
+
+  ipcMain.handle('devices:connectAgent', async (_e, { address }) => {
+    const target = String(address || '').trim();
+    if (!target) throw new Error('Enter the agent address, e.g. 192.168.1.42:8765');
+    const idx = target.lastIndexOf(':');
+    const host = idx > 0 ? target.slice(0, idx) : target;
+    const port = idx > 0 ? Number(target.slice(idx + 1)) || agent.AGENT_PORT : agent.AGENT_PORT;
+    const info = await agent.probe(host, port);
+    if (!info) throw new Error(`Could not reach the D-Argo agent at ${host}:${port}. Is the agent service running on the phone and the network reachable?`);
+    directAgent = { host, port };
+    currentSerial = `agent:${host}:${port}`;
+    await agent.bind(currentSerial).catch(() => {});
+    audit.add(null, 'device', `Agent-only connect ${host}:${port}`, true);
+    return { current: currentSerial, device: { host, port }, info };
+  });
+
+  ipcMain.handle('devices:disconnectAgent', async () => {
+    directAgent = null;
+    if (currentSerial && String(currentSerial).startsWith('agent:')) currentSerial = null;
+    return { current: currentSerial };
   });
 
   ipcMain.handle('devices:disconnect', async (_e, { address }) => {

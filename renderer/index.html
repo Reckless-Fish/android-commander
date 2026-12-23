@@ -6,6 +6,8 @@
   <title>D-Argo // device ops terminal</title>
   <link rel="stylesheet" href="styles.css" />
   <link rel="stylesheet" href="dargo.css" />
+  <link rel="stylesheet" href="theme.css" />
+  <script src="theme.js"></script>
 </head>
 <body>
 <div class="atmosphere" aria-hidden="true">
@@ -85,6 +87,8 @@
 
       <span class="spacer"></span>
 
+      <button id="btnTheme" class="icon-btn" title="Theme, accent &amp; light mode" aria-label="Theme">◑</button>
+
       <button id="openPalette" class="palette-btn" title="Command palette (Ctrl+K)">
         <span class="pb-ic">⌘</span> Commands <span class="kbd">Ctrl</span><span class="kbd">K</span>
       </button>
@@ -130,6 +134,16 @@
         <div class="connect-card">
           <div class="cc-head"><span class="cc-num">04</span><h4>Remote / mobile data</h4></div>
           <p class="muted">ADB cannot cross carrier NAT. Use a VPN or tunnel (e.g. Tailscale) and connect to that IP:port — or reach the Companion Agent endpoint (<code>:8765</code>) directly from any network that can see the phone.</p>
+        </div>
+        <div class="connect-card" id="agentOnlyCard">
+          <div class="cc-head"><span class="cc-num">05</span><h4>Agent only · no ADB</h4></div>
+          <p class="muted">Talks straight to the Companion Agent on port <code>8765</code> over Wi-Fi, the phone's hotspot, or a VPN/tunnel for mobile data. ADB-only features (mirror, shell, files, apps) stay unavailable in this mode.</p>
+          <div class="row">
+            <input id="agentAddr" placeholder="192.168.1.42:8765" spellcheck="false" />
+            <button id="btnAgentConnect" class="btn primary">Connect</button>
+            <button id="btnAgentDisconnect" class="btn">Disconnect</button>
+          </div>
+          <div id="agentConnStatus" class="pair-status muted small"></div>
         </div>
       </div>
     </div>

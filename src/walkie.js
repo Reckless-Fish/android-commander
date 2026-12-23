@@ -27,7 +27,8 @@ class Walkie {
     this.txBytes = 0;
     this.rxBytes = 0;
     return new Promise((resolve) => {
-      const sock = net.connect({ host: '127.0.0.1', port: agent.WALKIE_LOCAL_PORT });
+      const ep = agent.netEndpoint();
+      const sock = net.connect({ host: ep.host, port: ep.walkiePort });
       this.sock = sock;
       let settled = false;
       const done = (status) => {

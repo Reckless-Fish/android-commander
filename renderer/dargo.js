@@ -1699,6 +1699,7 @@ const DG_FIXES = [
   [/enoent|no such file|not found/i, 'Check the path still exists on the phone - the Files tab can browse it.'],
   [/timeout|timed out/i, 'The phone may be asleep or busy. Wake it, then retry.'],
   [/permission denied/i, 'Grant the permission on the phone, or enable the developer setting it needs.'],
+  [/needs adb/i, 'Reconnect the phone over USB or Wi-Fi debugging for ADB features - agent-only mode covers tracking, notifications, camera, walkie, SMS, calls and gallery.'],
   [/no active window|accessibility/i, 'Enable D-Argo Accessibility for the companion agent in Android Settings › Accessibility.'],
 ];
 function dgExplain(msg) {
@@ -2122,6 +2123,40 @@ function dgActInit() {
   });
 }
 
+// ---- agent-only transport (no ADB): Wi-Fi, hotspot, mobile data via VPN ----
+function bindDirectConnect() {
+  const input = el('agentAddr');
+  if (!input) return;
+  try { input.value = localStorage.getItem('dargo.lastAgentAddr') || ''; } catch (_) {}
+  const connect = el('btnAgentConnect');
+  if (connect) connect.addEventListener('click', async () => {
+    const address = (el('agentAddr').value || '').trim();
+    if (!address) { toast('Enter the agent address first, e.g. 192.168.1.42:8765', 'error'); return; }
+    const busy = dgBusy(connect, 'Connecting…');
+    setText('agentConnStatus', `reaching ${address} …`);
+    try {
+      const r = await ac.devices.connectAgent(address);
+      try { localStorage.setItem('dargo.lastAgentAddr', address); } catch (_) {}
+      const v = r.info && r.info.version ? ` · agent v${r.info.version}` : '';
+      setText('agentConnStatus', `connected to ${r.device.host}:${r.device.port}${v} · no ADB`);
+      toast('Connected to the D-Argo agent without ADB', 'ok');
+      await refreshDevices(true);
+    } catch (e) {
+      setText('agentConnStatus', errMsg(e));
+      toast(errMsg(e), 'error');
+    } finally { busy.done(); }
+  });
+  const off = el('btnAgentDisconnect');
+  if (off) off.addEventListener('click', async () => {
+    try {
+      await ac.devices.disconnectAgent();
+      setText('agentConnStatus', 'disconnected');
+      toast('Agent-only connection closed');
+      await refreshDevices(true);
+    } catch (e) { toast(errMsg(e), 'error'); }
+  });
+}
+
 function initPolish() {
   dgGlideSegments();
   dgMenuInit();
@@ -2129,6 +2164,7 @@ function initPolish() {
   dgTiltInit();
   dgWhyInit();
   dgActInit();
+  bindDirectConnect();
   ['smsList', 'contactsList', 'callsList', 'capturesGrid', 'galleryGrid', 'walkieLog', 'uiTreeList', 'notifList', 'logcatOut', 'shellLog', 'broadcastResults']
     .forEach((id) => dgRubberBand(el(id)));
   dgLabelsAbove(['smsTo', 'smsText', 'geoName', 'geoLat', 'geoLon', 'geoRadius', 'unlockValue', 'backupPath', 'mdmPkg', 'clipValue', 'dialNumber', 'broadcastValue', 'a11yGestureInput', 'screenSecs']);

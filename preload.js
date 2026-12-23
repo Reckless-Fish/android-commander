@@ -13,6 +13,8 @@ contextBridge.exposeInMainWorld('ac', {
     connect: (address) => invoke('devices:connect', { address }),
     disconnect: (address) => invoke('devices:disconnect', { address }),
     pair: (address, code) => invoke('devices:pair', { address, code }),
+    connectAgent: (address) => invoke('devices:connectAgent', { address }),
+    disconnectAgent: () => invoke('devices:disconnectAgent'),
     enableWifi: () => invoke('devices:enableWifi'),
     useUsb: () => invoke('devices:useUsb'),
   },
