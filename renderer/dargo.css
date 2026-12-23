@@ -1,0 +1,286 @@
+/* D-Argo interaction polish layer.
+   Loaded after styles.css. Every rule is namespaced .dg-* or scoped to
+   existing components so the base cyberdeck theme stays untouched. */
+
+:root {
+  --dg-spring: cubic-bezier(.34, 1.56, .64, 1);
+  --dg-out: cubic-bezier(.22, 1, .36, 1);
+  --dg-fast: 140ms;
+  --dg-med: 260ms;
+}
+
+/* ============================================================ 1. toggle squash === */
+.switch .sw-track { transition: background .18s, border-color .18s, transform .18s var(--dg-spring); }
+.switch:active .sw-track { transform: scale(.93, .88); }
+.sw-knob { transform-origin: left center; }
+.switch input:checked + .sw-track .sw-knob { transform-origin: right center; }
+.switch input:not(:checked):active + .sw-track .sw-knob { transform: scaleX(1.35); }
+.switch input:checked:active + .sw-track .sw-knob { transform: translateX(16px) scaleX(1.35); }
+
+/* ====================================================== 2/9. hold + pause to confirm === */
+.dg-hold { position: relative; overflow: hidden; touch-action: none; }
+.dg-hold::before {
+  content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+  background: linear-gradient(90deg, var(--dg-hold-color, rgba(45, 212, 187, .45)) calc(var(--dg-hold, 0) * 100%), transparent 0);
+  opacity: .55;
+}
+.dg-hold.danger { --dg-hold-color: rgba(251, 113, 133, .5); }
+.dg-hold.holding { border-color: var(--dg-hold-color, rgba(45, 212, 187, .6)); }
+.dg-hold > * { position: relative; }
+
+.dg-undo { display: flex; align-items: center; gap: 10px; }
+.dg-undo-btn {
+  flex: none; border: 1px solid rgba(251, 191, 36, .5); background: rgba(251, 191, 36, .1);
+  color: #fde68a; border-radius: 7px; padding: 3px 9px; font-size: 11px; font-weight: 600; cursor: pointer;
+}
+.dg-undo-btn:hover { background: rgba(251, 191, 36, .2); }
+.dg-undo-bar { position: absolute; left: 0; bottom: 0; height: 2px; background: var(--amber); animation: dgUndoCountdown linear forwards; }
+@keyframes dgUndoCountdown { from { width: 100%; } to { width: 0; } }
+
+/* ============================================================ 3. tap pill glide === */
+.seg.dg-glide { position: relative; }
+.seg.dg-glide .dg-glider {
+  position: absolute; top: 2px; bottom: 2px; left: 0; width: 0; z-index: 0; pointer-events: none;
+  border-radius: 7px; background: rgba(45, 212, 187, .16);
+  box-shadow: inset 0 0 0 1px rgba(45, 212, 187, .36);
+  transition: transform var(--dg-med) var(--dg-out), width var(--dg-med) var(--dg-out);
+}
+.seg.dg-glide button { position: relative; z-index: 1; }
+.seg.dg-glide button.on { background: transparent; box-shadow: none; }
+
+/* ========================================================== 4. skeleton handoff === */
+.dg-skeleton { display: flex; flex-direction: column; gap: 12px; padding: 14px; }
+.dg-sk-row { display: flex; align-items: center; gap: 10px; }
+.dg-sk {
+  border-radius: 6px; height: 11px; flex: none;
+  background: linear-gradient(100deg, rgba(111, 138, 166, .10) 32%, rgba(94, 234, 212, .16) 50%, rgba(111, 138, 166, .10) 68%);
+  background-size: 220% 100%; animation: dgShimmer 1.35s linear infinite;
+}
+.dg-sk.avatar { width: 26px; height: 26px; border-radius: 50%; }
+.dg-sk.thumb { width: 44px; height: 34px; border-radius: 7px; }
+.dg-sk.w-20 { width: 20%; } .dg-sk.w-35 { width: 35%; } .dg-sk.w-50 { width: 50%; }
+.dg-sk.w-70 { width: 70%; } .dg-sk.w-90 { width: 90%; } .dg-sk.grow { flex: 1; }
+.dg-handoff { animation: dgHandoff var(--dg-med) var(--dg-out) both; }
+@keyframes dgShimmer { from { background-position: 120% 0; } to { background-position: -120% 0; } }
+@keyframes dgHandoff { from { opacity: 0; transform: translateY(4px); filter: blur(3px); } }
+
+/* ========================================================= 5. button to progress === */
+.dg-busy { position: relative; overflow: hidden; }
+.dg-busy-bar {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 2px; border-radius: 2px;
+  background: linear-gradient(90deg, var(--teal), var(--cyan));
+  transform-origin: left center; transform: scaleX(var(--dg-progress, .25));
+  transition: transform .25s linear;
+}
+.dg-busy.indeterminate .dg-busy-bar { width: 40%; animation: dgIndeterminate 1.15s var(--ease) infinite; }
+.dg-busy .dg-busy-label { display: inline-flex; align-items: center; gap: 7px; }
+.dg-busy .dg-spin {
+  width: 11px; height: 11px; border-radius: 50%; flex: none;
+  border: 2px solid rgba(94, 234, 212, .25); border-top-color: var(--teal-2);
+  animation: dgSpin .7s linear infinite;
+}
+@keyframes dgSpin { to { transform: rotate(360deg); } }
+@keyframes dgIndeterminate { from { transform: translateX(-110%); } to { transform: translateX(360%); } }
+
+/* ========================================================== 6. origin aware menu === */
+.dg-menu {
+  position: fixed; z-index: 95; min-width: 190px; max-width: 280px; padding: 5px;
+  border-radius: 11px; background: rgba(9, 16, 26, .97);
+  border: 1px solid var(--line-2); box-shadow: 0 22px 60px rgba(0, 0, 0, .6);
+  backdrop-filter: blur(14px); transform-origin: var(--dg-origin, top left);
+  animation: dgPop var(--dg-fast) var(--dg-out);
+}
+.dg-menu button {
+  display: flex; align-items: center; gap: 9px; width: 100%; text-align: left;
+  padding: 7px 9px; border: 0; border-radius: 7px; background: transparent;
+  color: var(--text); font-size: 12px; cursor: pointer;
+}
+.dg-menu button:hover, .dg-menu button:focus-visible { background: rgba(94, 234, 212, .08); outline: none; }
+.dg-menu button.danger { color: #fecdd3; }
+.dg-menu button.danger:hover { background: rgba(251, 113, 133, .12); }
+.dg-menu .dg-menu-sep { height: 1px; margin: 4px 6px; background: var(--line); }
+.dg-menu .dg-menu-note { padding: 6px 9px 3px; font: 600 9.5px var(--font-mono); letter-spacing: .1em; text-transform: uppercase; color: var(--dim); }
+@keyframes dgPop { from { opacity: 0; transform: scale(.92); filter: blur(3px); } }
+
+/* ============================================================== 7. search expand === */
+.search-box { transition: width var(--dg-med) var(--dg-out); }
+.search-box.narrow:focus-within { width: 270px; }
+.search-box:not(.narrow):not(.wide):focus-within { width: 300px; }
+.search-box.wide:focus-within { width: min(540px, 55vw); }
+
+/* ============================================================== 8. velocity tilt === */
+.dg-tilt {
+  transform: perspective(720px) rotateX(var(--dg-rx, 0deg)) rotateY(var(--dg-ry, 0deg));
+  transition: transform .5s var(--dg-spring);
+}
+.dg-tilt.dg-tilting { transition: transform 60ms linear; }
+
+/* ========================================================== 10. expand in place === */
+.dg-expand { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--dg-med) var(--dg-out); }
+.dg-expand > * { overflow: hidden; min-height: 0; }
+.dg-expand.open { grid-template-rows: 1fr; }
+
+/* ================================================== 11. crossfade icon with blur === */
+.dg-swap { display: inline-grid; vertical-align: middle; }
+.dg-swap > span { grid-area: 1 / 1; transition: opacity var(--dg-fast), filter var(--dg-fast), transform var(--dg-fast) var(--dg-out); }
+.dg-swap > span.out { opacity: 0; filter: blur(4px); transform: scale(.86); }
+.dg-swap > span.in { opacity: 1; filter: blur(0); transform: scale(1); }
+
+/* ========================================================= 13. reveal with masks === */
+.dg-mask-reveal {
+  -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 45%, transparent 100%);
+  mask-image: linear-gradient(180deg, #000 0%, #000 45%, transparent 100%);
+  -webkit-mask-size: 100% 260%; mask-size: 100% 260%;
+  -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat;
+  animation: dgMaskIn .5s var(--dg-out) both;
+}
+@keyframes dgMaskIn {
+  from { -webkit-mask-position: 0 -160%; mask-position: 0 -160%; opacity: .45; }
+  to { -webkit-mask-position: 0 0; mask-position: 0 0; opacity: 1; }
+}
+
+/* =========================================================== 14. stage the focus === */
+.dg-stagger > * { animation: dgRise .34s var(--dg-out) both; animation-delay: calc(var(--dg-i, 0) * 38ms); }
+@keyframes dgRise { from { opacity: 0; transform: translateY(5px); } }
+
+/* ================================================================ 15. fitts law === */
+.small-btn { min-height: 26px; }
+.seg button { min-height: 26px; }
+.btn { min-height: 30px; }
+#btnPTT { min-height: 64px; font-size: 14px; letter-spacing: .06em; }
+.dg-action-bar .btn, .dg-action-bar .small-btn { min-height: 32px; }
+
+/* ================================================================ 16. hicks law === */
+.dg-kebab {
+  flex: none; width: 26px; padding: 0 !important; display: inline-grid; place-items: center;
+  color: var(--muted); border: 1px solid var(--line); background: transparent; border-radius: 7px; cursor: pointer;
+}
+.dg-kebab:hover { color: var(--text); border-color: var(--line-2); background: rgba(94, 234, 212, .06); }
+.row-actions { display: inline-flex; align-items: center; gap: 6px; }
+.row-actions .primary-act { order: 0; }
+.row-actions .secondary-act { order: 1; opacity: .7; }
+.row-actions .secondary-act:hover, .row-actions .secondary-act:focus-visible { opacity: 1; }
+
+/* ============================================================ 17. doherty thresholds === */
+button:active:not(:disabled) { transform: translateY(1px) scale(.985); transition-duration: 0ms !important; }
+.dg-pending-dot {
+  display: inline-block; width: 6px; height: 6px; border-radius: 50%; margin-left: 6px;
+  background: var(--amber); box-shadow: 0 0 8px var(--amber); animation: pulse 1s ease-in-out infinite;
+}
+
+/* ========================================================== 18. main button same spot === */
+.dg-action-bar {
+  position: sticky; bottom: 0; z-index: 6; display: flex; align-items: center; gap: 8px;
+  padding: 10px 2px 6px; margin-top: 10px;
+  background: linear-gradient(0deg, var(--bg-1) 45%, rgba(7, 12, 19, .6) 75%, transparent);
+  backdrop-filter: blur(4px);
+}
+.dg-action-bar .dg-primary { margin-left: auto; }
+
+/* ========================================================== 19. label above inputs === */
+.dg-field { display: flex; flex-direction: column; gap: 4px; }
+.dg-field > .dg-label {
+  font: 600 9.5px var(--font-mono); letter-spacing: .12em; text-transform: uppercase; color: var(--dim);
+}
+.dg-field:focus-within > .dg-label { color: var(--teal); }
+
+/* ======================================================== 20. error explain the fix === */
+.toast .dg-fix { display: block; margin-top: 5px; padding-top: 5px; border-top: 1px solid rgba(251, 113, 133, .18); color: var(--muted); font-size: 11px; line-height: 1.4; }
+.toast .dg-fix::before { content: "Fix: "; color: var(--amber); font-weight: 600; }
+
+/* ================================================================ 22. progress === */
+.dg-progress { position: relative; height: 3px; border-radius: 3px; overflow: hidden; background: rgba(94, 234, 212, .08); }
+.dg-progress > i { display: block; height: 100%; width: 0; border-radius: inherit; background: linear-gradient(90deg, var(--teal), var(--cyan)); transition: width var(--dg-med) var(--ease); }
+.dg-progress.indeterminate > i { width: 38% !important; animation: dgIndeterminate 1.15s var(--ease) infinite; }
+
+/* =========================================================== 23. selected states === */
+.dg-selected { outline: 1px solid rgba(45, 212, 187, .55); outline-offset: -1px; background: rgba(45, 212, 187, .06) !important; }
+.cap-item.dg-selected, .gal-item.dg-selected { box-shadow: inset 0 0 0 1px rgba(45, 212, 187, .5), 0 0 22px rgba(45, 212, 187, .08); }
+.uitree-row.dg-selected { background: rgba(45, 212, 187, .08); }
+.target-chip input:checked ~ b { color: var(--teal-2); }
+.target-chip:has(input:checked) { border-color: rgba(45, 212, 187, .45); background: rgba(45, 212, 187, .06); }
+
+/* ================================================ 24. separated destructive actions === */
+.dg-danger-sep { flex: none; width: 1px; align-self: stretch; margin: 2px 3px; background: var(--line-2); }
+.dg-danger-zone { margin-top: 14px; padding: 12px; border: 1px dashed rgba(251, 113, 133, .28); border-radius: 11px; background: rgba(251, 113, 133, .03); }
+.dg-danger-zone > .dg-zone-title {
+  display: flex; align-items: center; gap: 6px; margin-bottom: 8px;
+  font: 700 9.5px var(--font-mono); letter-spacing: .14em; text-transform: uppercase; color: rgba(251, 113, 133, .8);
+}
+.dg-danger-zone .row { flex-wrap: wrap; }
+
+/* ============================================================ 25. empty states teach === */
+.dg-empty {
+  display: flex; flex-direction: column; align-items: center; gap: 7px;
+  padding: 26px 18px; text-align: center; border: 1px dashed var(--line-2); border-radius: var(--radius-sm);
+  background: linear-gradient(180deg, rgba(94, 234, 212, .035), transparent 70%);
+}
+.dg-empty .dg-empty-ic { font-size: 22px; line-height: 1; color: var(--teal); text-shadow: 0 0 18px rgba(45, 212, 187, .55); }
+.dg-empty b { font-size: 13px; color: var(--text); }
+.dg-empty p { margin: 0; max-width: 48ch; color: var(--muted); font-size: 11.5px; line-height: 1.5; }
+.dg-empty .btn { margin-top: 3px; }
+.dg-empty .dg-empty-hint { font: 10.5px var(--font-mono); color: var(--dim); }
+
+/* row-level kebab menu (origin aware, separated destructive actions) */
+.row-actions { position: relative; }
+.dg-row-menu {
+  position: fixed; z-index: 30; min-width: 158px; padding: 4px;
+  border-radius: 9px; background: rgba(9, 16, 26, .97); border: 1px solid var(--line-2);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, .55); backdrop-filter: blur(12px);
+  transform-origin: top right; animation: dgPop .14s var(--dg-out);
+}
+.dg-row-menu.hidden { display: none; }
+.dg-row-menu button {
+  display: flex; width: 100%; align-items: center; gap: 8px; border: 0; background: transparent;
+  border-radius: 6px; padding: 6px 8px; font-size: 11.5px; color: var(--text); cursor: pointer; text-align: left;
+}
+.dg-row-menu button:hover { background: rgba(94, 234, 212, .08); }
+.dg-row-menu button.danger { color: #fecdd3; }
+.dg-row-menu button.danger:hover { background: rgba(251, 113, 133, .12); }
+.dg-row-menu .dg-menu-sep { height: 1px; margin: 3px 5px; background: var(--line); }
+
+/* progress bars inside grids take a full row */
+.captures-grid > .dg-progress, .gallery-grid > .dg-progress { grid-column: 1 / -1; }
+.gallery-grid > .dg-empty, .captures-grid > .dg-empty { grid-column: 1 / -1; }
+.chip-row > .dg-empty, .log-list > .dg-empty, .sms-list > .dg-empty, .contacts-list > .dg-empty, .calls-list > .dg-empty { width: 100%; }
+
+/* the primary action keeps its spot while the panel scrolls */
+.dg-sticky-main { position: sticky; bottom: 6px; z-index: 4; box-shadow: 0 10px 30px rgba(0, 0, 0, .45); }
+
+/* inline SMS expansion keeps the row in place */
+.sms-body { cursor: pointer; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.sms-item.open .sms-body { -webkit-line-clamp: unset; overflow: visible; }
+
+/* ==================================================== 26. explain disabled buttons === */
+[disabled], .disabled { cursor: not-allowed; }
+button:disabled { opacity: .5; }
+.dg-why { position: relative; display: inline-flex; }
+.dg-why::after {
+  content: attr(data-why); position: absolute; bottom: calc(100% + 7px); left: 50%;
+  transform: translateX(-50%) translateY(4px); padding: 5px 9px; border-radius: 7px; white-space: nowrap;
+  background: rgba(7, 12, 19, .98); border: 1px solid var(--line-2); color: var(--muted); font-size: 10.5px;
+  opacity: 0; pointer-events: none; transition: opacity var(--dg-fast), transform var(--dg-fast); z-index: 80;
+}
+.dg-why:hover::after, .dg-why:focus-within::after { opacity: 1; transform: translateX(-50%) translateY(0); }
+.dg-why-tip {
+  position: fixed; z-index: 120; transform: translate(-50%, -100%); pointer-events: none;
+  padding: 5px 9px; border-radius: 7px; white-space: nowrap;
+  background: rgba(7, 12, 19, .98); border: 1px solid var(--line-2); color: var(--muted); font-size: 10.5px;
+  opacity: 0; transition: opacity var(--dg-fast);
+}
+.dg-why-tip.show { opacity: 1; }
+
+/* ======================================================= 27. readable line length === */
+.sms-body, .log-line, .placeholder, pre, .terminal-out, .dg-prose { max-width: 78ch; }
+.sms-body { text-wrap: pretty; }
+.dg-prose { text-wrap: pretty; }
+
+/* ============================================================ reduced motion === */
+@media (prefers-reduced-motion: reduce) {
+  .dg-mask-reveal { animation: none; -webkit-mask-image: none; mask-image: none; }
+  .dg-stagger > * { animation: none; }
+  .dg-sk { animation-duration: 4s; }
+  .dg-tilt { transition: none; }
+  .seg.dg-glide .dg-glider { transition: none; }
+  .dg-swap > span { transition: opacity 1ms; filter: none !important; }
+}

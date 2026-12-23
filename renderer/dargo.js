@@ -159,7 +159,7 @@ async function renderGeoList() {
   fences = Array.isArray(fences) ? fences : [];
   setText('geoCount', String(fences.length));
   if (!fences.length) {
-    wrap.innerHTML = '<div class="placeholder small">No zones yet — add one above.</div>';
+    wrap.innerHTML = dgEmptyHtml({ icon: '◎', title: 'No zones yet', body: 'Add a geofence above: name it, load the live position, pick a radius and choose enter/exit alerts.' });
     return;
   }
   wrap.innerHTML = fences.map((f) => `
@@ -404,7 +404,7 @@ function bindControlsExtras() {
   if (boostBtn) boostBtn.addEventListener('click', async () => {
     if (!needDevice()) return;
     const out = el('boostOut');
-    boostBtn.disabled = true;
+    const busy = dgBusy(boostBtn, 'Boosting…');
     try {
       const r = await ac.tools.boost();
       const b = r.before || {}, a = r.after || {};
@@ -415,7 +415,7 @@ function bindControlsExtras() {
       }
       toast(`Memory boost done — freed ${fmtBytes(freed)}`, 'ok');
     } catch (e) { toast(errMsg(e), 'error'); }
-    finally { boostBtn.disabled = false; }
+    finally { busy.done(); }
   });
 
   // ---- storage analyzer & backups ----
@@ -424,27 +424,28 @@ function bindControlsExtras() {
     if (!needDevice()) return;
     const body = el('storageBody');
     setBadge('storagePill', 'scanning…', false);
-    if (body) body.innerHTML = '<div class="placeholder small">Scanning /sdcard with du… this can take a little while.</div>';
+    const prog = dgProgress(body, { indeterminate: true });
     try {
       const r = await ac.storage.analyze();
+      prog.done();
       renderStorage(r);
       setBadge('storagePill', `scanned ${nowHMS()}`, true);
       toast('Storage analysis complete', 'ok');
-    } catch (e) { setBadge('storagePill', 'failed', false); toast(errMsg(e), 'error'); }
+    } catch (e) { prog.done(); setBadge('storagePill', 'failed', false); toast(errMsg(e), 'error'); }
   });
   const pull = el('btnBackupPull');
   if (pull) pull.addEventListener('click', async () => {
     if (!needDevice()) return;
     const out = el('backupOut');
     const src = (el('backupPath').value || '').trim() || '/sdcard/DCIM';
-    pull.disabled = true;
+    const busy = dgBusy(pull, 'Backing up…');
     try {
       if (out) { out.classList.remove('hidden'); out.textContent = `> pulling ${src} → Documents\\D-Argo Backups …`; }
       const r = await ac.storage.pullBackup(src);
       if (out) out.textContent = `> backup ${r.ok ? 'complete' : 'finished with warnings'}\n> source: ${r.source}\n> destination: ${r.destDir}\n${r.output || ''}`;
       toast(r.ok ? `Backup saved to ${r.destDir}` : 'Backup finished with warnings', r.ok ? 'ok' : 'error');
     } catch (e) { if (out) out.textContent = `> backup failed: ${errMsg(e)}`; toast(errMsg(e), 'error'); }
-    finally { pull.disabled = false; }
+    finally { busy.done(); }
   });
   const openB = el('btnBackupOpen');
   if (openB) openB.addEventListener('click', () => ac.storage.openBackups().catch((e) => toast(errMsg(e), 'error')));
@@ -556,6 +557,8 @@ function bindControlsExtras() {
   if (treeList) treeList.addEventListener('click', async (e) => {
     const btn = e.target.closest('button[data-tap]');
     if (!btn) return;
+    const row = btn.closest('.uitree-row');
+    if (row) treeList.querySelectorAll('.uitree-row').forEach((x) => x.classList.toggle('dg-selected', x === row));
     try { await ac.a11y.tap(Number(btn.dataset.tap)); toast(`Tapped node #${btn.dataset.tap}`, 'ok'); setTimeout(refreshUiTree, 900); }
     catch (err) { toast(errMsg(err), 'error'); }
   });
@@ -604,7 +607,7 @@ function renderStorage(r) {
 async function refreshUiTree() {
   const list = el('uiTreeList');
   const meta = el('uiTreeMeta');
-  if (list) list.innerHTML = '<div class="placeholder small">Reading accessibility tree…</div>';
+  dgSkeleton(list, 4);
   try {
     const r = await ac.a11y.tree();
     if (!r || !r.ok) throw new Error((r && r.error) || 'Could not read UI tree');
@@ -617,7 +620,10 @@ async function refreshUiTree() {
     walk(r.tree, 0);
     if (meta) meta.textContent = `${r.count || rows.length} nodes`;
     if (!list) return;
-    if (!rows.length) { list.innerHTML = '<div class="placeholder small">Tree is empty.</div>'; return; }
+    if (!rows.length) {
+      list.innerHTML = dgEmptyHtml({ icon: '◐', title: 'Nothing in the tree', body: 'The accessibility service may be off on the phone. Enable D-Argo Accessibility in Android Settings › Accessibility.', act: 'refresh-tree', actLabel: 'Read again' });
+      return;
+    }
     list.innerHTML = rows.map((n) => `
       <div class="uitree-row" data-node="${n.i}">
         <span class="uitree-indent" style="width:${Math.min(160, n.depth * 16)}px"></span>
@@ -720,21 +726,21 @@ async function dargoCamRecordToggle() {
     if (!camRecording) {
       await ac.camera.videoStart(lens);
       camRecording = true;
-      if (btn) { btn.textContent = '■ Stop video'; btn.classList.add('recording'); }
+      if (btn) { dgSwapText(btn, '■ Stop video'); btn.classList.add('recording'); }
       toast('Video recording started on phone', 'ok');
       setText('camStatus', 'recording video…');
     } else {
-      if (btn) btn.textContent = '… saving';
+      if (btn) dgSwapText(btn, '… saving');
       const cap = await ac.camera.videoStop();
       camRecording = false;
-      if (btn) { btn.textContent = '● Record video'; btn.classList.remove('recording'); }
+      if (btn) { dgSwapText(btn, '● Record video'); btn.classList.remove('recording'); }
       toast(`Video saved → ${cap.name} (${fmtBytes(cap.size)})`, 'ok');
       setText('camStatus', 'camera idle');
       await dargoRefreshCaptures();
     }
   } catch (e) {
     camRecording = false;
-    if (btn) { btn.textContent = '● Record video'; btn.classList.remove('recording'); }
+    if (btn) { dgSwapText(btn, '● Record video'); btn.classList.remove('recording'); }
     toast(errMsg(e), 'error');
   } finally { if (btn) btn.disabled = false; }
 }
@@ -839,6 +845,9 @@ function bindCamera() {
     if (!item) return;
     const id = item.dataset.capId;
     const btn = e.target.closest('button[data-cap-act]');
+    if (!btn || btn.dataset.capAct === 'open') {
+      grid.querySelectorAll('[data-cap-id]').forEach((x) => x.classList.toggle('dg-selected', x === item));
+    }
     try {
       if (btn && btn.dataset.capAct === 'del') {
         await ac.captures.remove(id);
@@ -865,11 +874,13 @@ async function dargoRefreshCaptures() {
   const grid = el('capturesGrid');
   if (!grid || capLoading) return;
   capLoading = true;
+  if (!grid.dataset.loaded) dgSkeleton(grid, 3, 'thumb');
   try {
     const items = await ac.captures.list();
     setText('capCount', String(items.length));
     if (!items.length) {
-      grid.innerHTML = '<div class="placeholder small">No captures yet — photos, videos, voice and screen recordings land here.</div>';
+      grid.innerHTML = dgEmptyHtml({ icon: '▣', title: 'No captures yet', body: 'Photos, videos, voice clips and screen recordings land here once you capture them.', act: 'open-camera', actLabel: 'Open camera' });
+      grid.dataset.loaded = '1';
       return;
     }
     const icon = { image: '▣', video: '▶', audio: '♪', file: '▤' };
@@ -880,11 +891,17 @@ async function dargoRefreshCaptures() {
           <b title="${esc(c.name)}">${esc(c.name)}</b>
           <span class="muted small">${fmtBytes(c.size)} · ${esc(c.kind)} · ${fmtDateTime(c.mtime)}</span>
         </div>
-        <div class="cap-actions">
+        <div class="cap-actions row-actions">
           <button class="small-btn" data-cap-act="open">Preview</button>
-          <button class="small-btn danger" data-cap-act="del">✕</button>
+          <button class="dg-kebab" data-kebab aria-label="More actions" title="More actions">⋯</button>
+          <div class="dg-row-menu hidden">
+            <div class="dg-menu-sep"></div>
+            <button class="danger" data-cap-act="del">Delete capture</button>
+          </div>
         </div>
       </div>`).join('');
+    grid.dataset.loaded = '1';
+    dgHandoff(grid);
     // auto-preview the newest few images
     const newestImgs = items.filter((c) => c.kind === 'image' && c.size < 6 * 1024 * 1024).slice(0, 4);
     for (const c of newestImgs) {
@@ -895,7 +912,7 @@ async function dargoRefreshCaptures() {
       } catch (_) {}
     }
   } catch (e) {
-    grid.innerHTML = `<div class="placeholder small">${esc(errMsg(e))}</div>`;
+    grid.innerHTML = dgEmptyHtml({ icon: '⚠', title: 'Could not list captures', body: errMsg(e), act: 'load-captures', actLabel: 'Retry' });
   } finally { capLoading = false; }
 }
 
@@ -1012,7 +1029,7 @@ function dargoWalkieStatus() {
 async function dargoWalkieConnect() {
   if (!needDevice()) return;
   const btn = el('btnWalkieStart');
-  if (btn) btn.disabled = true;
+  const busy = dgBusy(btn, 'Connecting…');
   try {
     walkieLog('requesting microphone access…');
     let stream = null;
@@ -1060,7 +1077,7 @@ async function dargoWalkieConnect() {
     toast(errMsg(e), 'error');
     dargoWalkieTeardown();
     await ac.walkie.stop().catch(() => {});
-  } finally { if (btn) btn.disabled = false; }
+  } finally { busy.done(); }
 }
 
 function dargoWalkieTeardown() {
@@ -1097,13 +1114,13 @@ function bindWalkie() {
       e.preventDefault();
       walkie.ptt = true;
       ptt.classList.add('talking');
-      ptt.textContent = '🎙 TRANSMITTING…';
+      dgSwapText(ptt, '🎙 TRANSMITTING…');
     };
     const up = () => {
       if (!walkie.ptt) return;
       walkie.ptt = false;
       ptt.classList.remove('talking');
-      ptt.textContent = '🎙 HOLD TO TALK';
+      dgSwapText(ptt, '🎙 HOLD TO TALK');
     };
     ptt.addEventListener('pointerdown', down);
     ptt.addEventListener('pointerup', up);
@@ -1163,47 +1180,56 @@ const SMS_TYPES = { 1: ['inbox', 'green'], 2: ['sent', 'blue'], 3: ['draft', 'gr
 function renderSms() {
   const box = el('smsList');
   if (!box) return;
-  const q = (el('smsSearch') && el('smsSearch').value || '').trim().toLowerCase();
-  const unreadOnly = el('smsUnreadOnly') && el('smsUnreadOnly').checked;
-  let items = sortByDateDesc(smsItems);
-  if (unreadOnly) items = items.filter((m) => !m.read);
-  if (q) items = items.filter((m) => `${m.address || ''} ${m.body || ''}`.toLowerCase().includes(q));
-  setText('smsCount', `${items.length}/${smsItems.length}`);
-  if (!items.length) {
-    box.innerHTML = `<div class="placeholder small">${smsItems.length ? 'No messages match the filter.' : 'No SMS found on the phone.'}</div>`;
-    return;
-  }
-  box.innerHTML = items.slice(0, 250).map((m) => {
-    const t = SMS_TYPES[m.type] || ['sms', 'gray'];
-    const otp = extractOtp({ title: '', text: m.body });
-    return `<div class="sms-item ${m.read ? '' : 'unread'}" data-sms-id="${esc(String(m.id))}">
-      <div class="sms-head">
-        <span class="pill ${t[1]}">${t[0]}</span>
-        <b class="mono">${esc(m.address || 'unknown')}</b>
-        ${m.read ? '' : '<span class="pill amber">unread</span>'}
-        ${otp ? `<button class="otp-chip" data-otp="${esc(otp)}">OTP ${esc(otp)} ⧉</button>` : ''}
-        <span class="spacer" style="flex:1;"></span>
-        <span class="muted small mono">${fmtDateTime(m.date)}</span>
-      </div>
-      <div class="sms-body">${esc(m.body || '')}</div>
-      <div class="sms-actions">
-        <button class="small-btn" data-sms-act="reply" data-addr="${esc(m.address || '')}">Reply</button>
-        <button class="small-btn" data-sms-act="toggle" data-read="${m.read ? '0' : '1'}">Mark ${m.read ? 'unread' : 'read'}</button>
-        <button class="small-btn danger" data-sms-act="del">Delete</button>
-      </div>
-    </div>`;
-  }).join('');
+  dgWithScroll(box, () => {
+    const q = (el('smsSearch') && el('smsSearch').value || '').trim().toLowerCase();
+    const unreadOnly = el('smsUnreadOnly') && el('smsUnreadOnly').checked;
+    let items = sortByDateDesc(smsItems);
+    if (unreadOnly) items = items.filter((m) => !m.read);
+    if (q) items = items.filter((m) => `${m.address || ''} ${m.body || ''}`.toLowerCase().includes(q));
+    setText('smsCount', `${items.length}/${smsItems.length}`);
+    if (!items.length) {
+      box.innerHTML = smsItems.length
+        ? dgEmptyHtml({ icon: '⌕', title: 'No messages match', body: 'Clear the search or turn off “unread only” to see the rest of the inbox.', act: 'clear-filter', actLabel: 'Clear filter' })
+        : dgEmptyHtml({ icon: '✉', title: 'No SMS found on the phone', body: 'The inbox is empty, or the companion agent is missing SMS permission.', act: 'load-sms', actLabel: 'Load SMS' });
+      return;
+    }
+    box.innerHTML = items.slice(0, 250).map((m) => {
+      const t = SMS_TYPES[m.type] || ['sms', 'gray'];
+      const otp = extractOtp({ title: '', text: m.body });
+      return `<div class="sms-item ${m.read ? '' : 'unread'}" data-sms-id="${esc(String(m.id))}">
+        <div class="sms-head">
+          <span class="pill ${t[1]}">${t[0]}</span>
+          <b class="mono">${esc(m.address || 'unknown')}</b>
+          ${m.read ? '' : '<span class="pill amber">unread</span>'}
+          ${otp ? `<button class="otp-chip" data-otp="${esc(otp)}">OTP ${esc(otp)} ⧉</button>` : ''}
+          <span class="spacer" style="flex:1;"></span>
+          <span class="muted small mono">${fmtDateTime(m.date)}</span>
+        </div>
+        <div class="sms-body" data-sms-expand title="Click to expand">${esc(m.body || '')}</div>
+        <div class="sms-actions row-actions">
+          <button class="small-btn" data-sms-act="reply" data-addr="${esc(m.address || '')}">Reply</button>
+          <button class="dg-kebab" data-kebab aria-label="More actions" title="More actions">⋯</button>
+          <div class="dg-row-menu hidden">
+            <button data-sms-act="toggle" data-read="${m.read ? '0' : '1'}">Mark ${m.read ? 'unread' : 'read'}</button>
+            <div class="dg-menu-sep"></div>
+            <button class="danger" data-sms-act="del">Delete message</button>
+          </div>
+        </div>
+      </div>`;
+    }).join('');
+  });
+  dgHandoff(box);
 }
 
 async function loadSms() {
-  if (!state.current) { const b = el('smsList'); if (b) b.innerHTML = '<div class="placeholder small">Select a device first.</div>'; return; }
+  if (!state.current) { const b = el('smsList'); if (b) b.innerHTML = dgEmptyHtml({ icon: '✉', title: 'Select a device first', body: 'Connect a phone to read its SMS inbox.' }); return; }
   const box = el('smsList');
-  if (box) box.innerHTML = '<div class="placeholder small">Reading SMS from phone…</div>';
+  dgSkeleton(box, 4, 'list');
   try {
     smsItems = await ac.sms.list(300);
     renderSms();
   } catch (e) {
-    if (box) box.innerHTML = `<div class="placeholder small">${esc(errMsg(e))}</div>`;
+    if (box) box.innerHTML = dgEmptyHtml({ icon: '⚠', title: 'Could not read SMS', body: errMsg(e), act: 'load-sms', actLabel: 'Retry' });
     toast(errMsg(e), 'error');
   }
 }
@@ -1211,28 +1237,39 @@ async function loadSms() {
 function renderContacts() {
   const box = el('contactsList');
   if (!box) return;
-  const q = (el('contactsSearch') && el('contactsSearch').value || '').trim().toLowerCase();
-  let items = contactItems;
-  if (q) items = items.filter((c) => `${c.name || ''} ${c.number || ''}`.toLowerCase().includes(q));
-  setText('contactsCount', `${items.length}/${contactItems.length}`);
-  if (!items.length) { box.innerHTML = `<div class="placeholder small">${contactItems.length ? 'No contacts match the search.' : 'No contacts found on the phone.'}</div>`; return; }
-  box.innerHTML = items.slice(0, 400).map((c) => {
-    const initial = (c.name || c.number || '?').trim().charAt(0).toUpperCase();
-    return `<div class="contact-item">
-      <span class="avatar">${esc(initial)}</span>
-      <div class="contact-main"><b>${esc(c.name || '(no name)')}</b><span class="mono muted small">${esc(c.number || '')}</span></div>
-      <button class="small-btn" data-contact-act="sms" data-number="${esc(c.number || '')}">✉ SMS</button>
-      <button class="small-btn primary" data-contact-act="call" data-number="${esc(c.number || '')}">📞 Call</button>
-    </div>`;
-  }).join('');
+  dgWithScroll(box, () => {
+    const q = (el('contactsSearch') && el('contactsSearch').value || '').trim().toLowerCase();
+    let items = contactItems;
+    if (q) items = items.filter((c) => `${c.name || ''} ${c.number || ''}`.toLowerCase().includes(q));
+    setText('contactsCount', `${items.length}/${contactItems.length}`);
+    if (!items.length) {
+      box.innerHTML = contactItems.length
+        ? dgEmptyHtml({ icon: '⌕', title: 'No contacts match', body: 'Try a shorter search - names and numbers are both searched.' })
+        : dgEmptyHtml({ icon: '▤', title: 'No contacts on the phone', body: 'The contacts list is empty, or the agent is missing the Contacts permission.', act: 'load-contacts', actLabel: 'Load contacts' });
+      return;
+    }
+    box.innerHTML = items.slice(0, 400).map((c) => {
+      const initial = (c.name || c.number || '?').trim().charAt(0).toUpperCase();
+      return `<div class="contact-item">
+        <span class="avatar">${esc(initial)}</span>
+        <div class="contact-main"><b>${esc(c.name || '(no name)')}</b><span class="mono muted small">${esc(c.number || '')}</span></div>
+        <button class="small-btn" data-contact-act="sms" data-number="${esc(c.number || '')}">✉ SMS</button>
+        <button class="small-btn primary" data-contact-act="call" data-number="${esc(c.number || '')}">📞 Call</button>
+      </div>`;
+    }).join('');
+  });
+  dgHandoff(box);
 }
 
 async function loadContacts() {
-  if (!state.current) return;
+  if (!state.current) { const b = el('contactsList'); if (b) b.innerHTML = dgEmptyHtml({ icon: '▤', title: 'Select a device first', body: 'Connect a phone to read its contacts.' }); return; }
   const box = el('contactsList');
-  if (box) box.innerHTML = '<div class="placeholder small">Reading contacts from phone…</div>';
+  dgSkeleton(box, 4, 'list');
   try { contactItems = await ac.comms.contacts(); renderContacts(); }
-  catch (e) { if (box) box.innerHTML = `<div class="placeholder small">${esc(errMsg(e))}</div>`; toast(errMsg(e), 'error'); }
+  catch (e) {
+    if (box) box.innerHTML = dgEmptyHtml({ icon: '⚠', title: 'Could not read contacts', body: errMsg(e), act: 'load-contacts', actLabel: 'Retry' });
+    toast(errMsg(e), 'error');
+  }
 }
 
 const CALL_TYPES = { 1: ['incoming', 'green', '↙'], 2: ['outgoing', 'blue', '↗'], 3: ['missed', 'red', '✕'], 4: ['voicemail', 'amber', '✉'], 5: ['rejected', 'red', '⊘'], 6: ['blocked', 'red', '⛔'] };
@@ -1240,27 +1277,36 @@ const CALL_TYPES = { 1: ['incoming', 'green', '↙'], 2: ['outgoing', 'blue', '�
 function renderCallLog() {
   const box = el('callsList');
   if (!box) return;
-  const items = sortByDateDesc(callItems);
-  setText('callsCount', String(items.length));
-  if (!items.length) { box.innerHTML = '<div class="placeholder small">No calls in the log.</div>'; return; }
-  box.innerHTML = items.slice(0, 250).map((c) => {
-    const t = CALL_TYPES[c.type] || ['call', 'gray', '•'];
-    const dur = Number(c.duration) || 0;
-    return `<div class="call-item">
-      <span class="call-ic ${t[1]}">${t[2]}</span>
-      <div class="contact-main"><b>${esc(c.name || c.number || 'unknown')}</b><span class="mono muted small">${esc(c.name ? c.number || '' : '')} · ${t[0]} · ${dur ? `${Math.floor(dur / 60)}m ${dur % 60}s` : '0s'}</span></div>
-      <span class="muted small mono">${fmtDateTime(c.date)}</span>
-      <button class="small-btn" data-call-back="${esc(c.number || '')}">Call back</button>
-    </div>`;
-  }).join('');
+  dgWithScroll(box, () => {
+    const items = sortByDateDesc(callItems);
+    setText('callsCount', String(items.length));
+    if (!items.length) {
+      box.innerHTML = dgEmptyHtml({ icon: '☎', title: 'No calls in the log', body: 'Make or receive a call on the phone, then refresh. The agent needs the Call Log permission.', act: 'load-calls', actLabel: 'Refresh call log' });
+      return;
+    }
+    box.innerHTML = items.slice(0, 250).map((c) => {
+      const t = CALL_TYPES[c.type] || ['call', 'gray', '•'];
+      const dur = Number(c.duration) || 0;
+      return `<div class="call-item">
+        <span class="call-ic ${t[1]}">${t[2]}</span>
+        <div class="contact-main"><b>${esc(c.name || c.number || 'unknown')}</b><span class="mono muted small">${esc(c.name ? c.number || '' : '')} · ${t[0]} · ${dur ? `${Math.floor(dur / 60)}m ${dur % 60}s` : '0s'}</span></div>
+        <span class="muted small mono">${fmtDateTime(c.date)}</span>
+        <button class="small-btn" data-call-back="${esc(c.number || '')}">Call back</button>
+      </div>`;
+    }).join('');
+  });
+  dgHandoff(box);
 }
 
 async function loadCallLog() {
-  if (!state.current) return;
+  if (!state.current) { const b = el('callsList'); if (b) b.innerHTML = dgEmptyHtml({ icon: '☎', title: 'Select a device first', body: 'Connect a phone to read its call log.' }); return; }
   const box = el('callsList');
-  if (box) box.innerHTML = '<div class="placeholder small">Reading call log from phone…</div>';
+  dgSkeleton(box, 4, 'list');
   try { callItems = await ac.comms.calls(); renderCallLog(); }
-  catch (e) { if (box) box.innerHTML = `<div class="placeholder small">${esc(errMsg(e))}</div>`; toast(errMsg(e), 'error'); }
+  catch (e) {
+    if (box) box.innerHTML = dgEmptyHtml({ icon: '⚠', title: 'Could not read the call log', body: errMsg(e), act: 'load-calls', actLabel: 'Retry' });
+    toast(errMsg(e), 'error');
+  }
 }
 
 function bindComms() {
@@ -1273,14 +1319,14 @@ function bindComms() {
     const text = (el('smsText').value || '').trim();
     if (!to) { toast('Enter a recipient number', 'error'); return; }
     if (!text) { toast('Type a message first', 'error'); return; }
-    smsSend.disabled = true;
+    const busy = dgBusy(smsSend, 'Sending…');
     try {
       await ac.sms.send(to, text);
       el('smsText').value = '';
       toast(`SMS sent to ${to}`, 'ok');
       setTimeout(() => loadSms().catch(() => {}), 900);
     } catch (e) { toast(errMsg(e), 'error'); }
-    finally { smsSend.disabled = false; }
+    finally { busy.done(); }
   });
   const smsText = el('smsText');
   if (smsText) smsText.addEventListener('keydown', (e) => { if (e.key === 'Enter') el('btnSmsSend').click(); });
@@ -1403,10 +1449,10 @@ let galleryMeta = {};
 let galleryLoadSeq = 0;
 
 async function loadGallery() {
-  if (!state.current) { const g = el('galleryGrid'); if (g) g.innerHTML = '<div class="placeholder small">Select a device first.</div>'; return; }
+  if (!state.current) { const g = el('galleryGrid'); if (g) g.innerHTML = dgEmptyHtml({ icon: '▣', title: 'Select a device first', body: 'Connect a phone to browse its photos, videos and audio.' }); return; }
   const grid = el('galleryGrid');
   const seq = ++galleryLoadSeq;
-  grid.innerHTML = '<div class="placeholder small">Loading media from phone…</div>';
+  dgSkeleton(grid, 4, 'thumb');
   setText('galleryMeta', 'loading…');
   try {
     const items = await ac.media.list(galleryKind, 80);
@@ -1414,7 +1460,7 @@ async function loadGallery() {
     galleryItems = items;
     galleryMeta = {};
     if (!items.length) {
-      grid.innerHTML = `<div class="placeholder small">No ${galleryKind} found on the phone.</div>`;
+      grid.innerHTML = dgEmptyHtml({ icon: '▣', title: `No ${galleryKind} found on the phone`, body: 'Switch the media kind above, or check the agent has the Media permission.', act: 'load-gallery', actLabel: 'Reload' });
       setText('galleryMeta', '0 items');
       return;
     }
@@ -1427,16 +1473,21 @@ async function loadGallery() {
           <span class="muted small">${it.width ? `${it.width}×${it.height} · ` : ''}${it.duration ? `${Math.round(it.duration / 1000)}s · ` : ''}${fmtBytes(it.size || 0)}</span>
           <span class="muted small mono">${fmtDateTime(it.date)}</span>
         </div>
-        <div class="gal-actions">
+        <div class="gal-actions row-actions">
           <button class="small-btn" data-gal-act="save">⬇ Save</button>
-          <button class="small-btn danger" data-gal-act="del">Delete</button>
+          <button class="dg-kebab" data-kebab aria-label="More actions" title="More actions">⋯</button>
+          <div class="dg-row-menu hidden">
+            <div class="dg-menu-sep"></div>
+            <button class="danger" data-gal-act="del">Delete from phone</button>
+          </div>
         </div>
       </div>`).join('');
     setText('galleryMeta', `${items.length} ${galleryKind}`);
+    dgHandoff(grid);
     if (galleryKind !== 'audio') loadGalleryThumbs(seq);
   } catch (e) {
     if (seq !== galleryLoadSeq) return;
-    grid.innerHTML = `<div class="placeholder small">${esc(errMsg(e))}</div>`;
+    grid.innerHTML = dgEmptyHtml({ icon: '⚠', title: 'Could not load media', body: errMsg(e), act: 'load-gallery', actLabel: 'Retry' });
     setText('galleryMeta', 'error');
     toast(errMsg(e), 'error');
   }
@@ -1444,11 +1495,14 @@ async function loadGallery() {
 
 async function loadGalleryThumbs(seq) {
   const queue = galleryItems.slice(0, 48).map((it) => it.id);
+  const total = queue.length;
+  let finished = 0;
+  const prog = dgProgress(el('galleryGrid'), { value: 0, max: total });
   let active = 0;
   const next = async () => {
     if (active >= 4) return;
     const id = queue.shift();
-    if (id == null || seq !== galleryLoadSeq) return;
+    if (id == null || seq !== galleryLoadSeq) { if (seq !== galleryLoadSeq) prog.done(); return; }
     active++;
     try {
       const url = await ac.media.thumb(galleryKind, id);
@@ -1466,7 +1520,13 @@ async function loadGalleryThumbs(seq) {
         }
       }
     } catch (_) {}
-    finally { active--; if (queue.length) next(); }
+    finally {
+      active--;
+      finished++;
+      prog.set(finished, total);
+      if (finished >= total) prog.done();
+      if (queue.length) next();
+    }
   };
   for (let i = 0; i < 4; i++) next();
 }
@@ -1481,10 +1541,11 @@ function bindGallery() {
   if (refresh) refresh.addEventListener('click', () => loadGallery().catch((e) => toast(errMsg(e), 'error')));
   const grid = el('galleryGrid');
   if (grid) grid.addEventListener('click', async (e) => {
+    const row = e.target.closest('[data-gal-id]');
+    if (row) grid.querySelectorAll('[data-gal-id]').forEach((x) => x.classList.toggle('dg-selected', x === row));
     const btn = e.target.closest('button[data-gal-act]');
     if (!btn) return;
     if (!needDevice()) return;
-    const row = btn.closest('[data-gal-id]');
     const id = row && row.dataset.galId;
     const item = galleryItems.find((x) => String(x.id) === String(id));
     if (!item) return;
@@ -1496,7 +1557,6 @@ function bindGallery() {
         if (!r.canceled) toast(r.code === 0 ? `Saved → ${r.savedTo}` : (r.output || 'Pull failed').trim(), r.code === 0 ? 'ok' : 'error');
         btn.disabled = false;
       } else if (act === 'del') {
-        if (!window.confirm(`Delete ${item.name || 'this item'} from the phone?`)) return;
         await ac.media.remove(galleryKind, item.id, item.path);
         galleryItems = galleryItems.filter((x) => String(x.id) !== String(id));
         row.remove();
@@ -1518,7 +1578,7 @@ async function dargoBroadcastTargets() {
     broadcastDevices = r.devices || [];
   } catch (_) { broadcastDevices = state.devices || []; }
   if (!broadcastDevices.length) {
-    wrap.innerHTML = '<span class="muted small">No ADB devices discovered yet.</span>';
+    wrap.innerHTML = dgEmptyHtml({ icon: '⇶', title: 'No ADB devices', body: 'Plug a phone in over USB or connect one over Wi-Fi, then rescan.', act: 'refresh-targets', actLabel: 'Rescan devices' });
     setText('broadcastTargetMeta', '0 devices');
     return;
   }
@@ -1556,9 +1616,9 @@ function bindBroadcast() {
     if (!serials.length) { toast('No target devices checked', 'error'); return; }
     if (type !== 'screenshot' && !value.trim()) { toast('Enter a command / key / URL first', 'error'); return; }
     const box = el('broadcastResults');
-    run.disabled = true;
+    const busy = dgBusy(run, `Broadcasting to ${serials.length}…`);
     setBadge('broadcastPill', 'running…', false);
-    if (box) box.innerHTML = '<div class="placeholder small">Broadcasting…</div>';
+    dgProgress(box, { indeterminate: true });
     try {
       const r = await ac.broadcast.run(type, value.trim(), serials);
       setBadge('broadcastPill', `${r.ok}/${r.total} ok`, r.ok === r.total && r.ok > 0);
@@ -1570,9 +1630,9 @@ function bindBroadcast() {
       toast(`Broadcast complete — ${r.ok}/${r.total} succeeded`, r.ok === r.total ? 'ok' : 'error');
     } catch (e) {
       setBadge('broadcastPill', 'failed', false);
-      if (box) box.innerHTML = `<div class="placeholder small">${esc(errMsg(e))}</div>`;
+      if (box) box.innerHTML = dgEmptyHtml({ icon: '⚠', title: 'Broadcast failed', body: errMsg(e), act: 'refresh-targets', actLabel: 'Rescan devices' });
       toast(errMsg(e), 'error');
-    } finally { run.disabled = false; }
+    } finally { busy.done(); }
   });
 }
 
@@ -1617,6 +1677,507 @@ function bindNotifExtras() {
   renderOtpVault();
 }
 
+// ================================================================ UI polish ===
+// Interaction layer for the 27 polish items: squash toggles, pill glide,
+// hold/pause to confirm, skeleton handoff, button-to-progress, origin-aware
+// menus, search expand, velocity tilt, rubber banding, mask reveals, staged
+// focus, Fitts/Hicks/Doherty heuristics, stable primary actions, labels above
+// inputs, error fixes, scroll memory, progress, selected states, separated
+// destructive actions, teaching empty states, disabled reasons and line length.
+
+const dgReduced = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+function dgQA(sel, root) { return Array.from((root || document).querySelectorAll(sel)); }
+
+// ---- errors explain the fix (20) ----
+const DG_FIXES = [
+  [/no device selected|connect a device first/i, 'Connect a phone over ADB, then pick it in the device selector at the top.'],
+  [/offline|unauthorized|no permissions/i, 'Replug the USB cable (or run adb reconnect), then accept the debugging prompt on the phone.'],
+  [/agent/i, 'Open Tools & Agent, install the companion agent on the phone, then retry.'],
+  [/microphone|getusermedia|notallowed/i, 'Allow microphone access in Windows Settings › Privacy › Microphone, then reconnect.'],
+  [/econnrefused|socket|bridge|18766/i, 'The walkie bridge is unreachable. Reconnect the phone, then press Connect again.'],
+  [/enoent|no such file|not found/i, 'Check the path still exists on the phone - the Files tab can browse it.'],
+  [/timeout|timed out/i, 'The phone may be asleep or busy. Wake it, then retry.'],
+  [/permission denied/i, 'Grant the permission on the phone, or enable the developer setting it needs.'],
+  [/no active window|accessibility/i, 'Enable D-Argo Accessibility for the companion agent in Android Settings › Accessibility.'],
+];
+function dgExplain(msg) {
+  const s = String(msg || '');
+  for (const [re, fix] of DG_FIXES) if (re.test(s)) return fix;
+  return '';
+}
+
+// ---- skeleton handoff (4) ----
+function dgSkeleton(box, rows, variant) {
+  if (!box) return;
+  const n = rows || 3;
+  const row = variant === 'thumb'
+    ? '<div class="dg-sk-row"><span class="dg-sk thumb"></span><div style="flex:1;display:flex;flex-direction:column;gap:6px"><span class="dg-sk w-50"></span><span class="dg-sk w-90"></span></div></div>'
+    : variant === 'list'
+      ? '<div class="dg-sk-row"><span class="dg-sk avatar"></span><div style="flex:1;display:flex;flex-direction:column;gap:6px"><span class="dg-sk w-35"></span><span class="dg-sk w-90"></span></div></div>'
+      : '<div class="dg-sk-row"><span class="dg-sk w-35"></span><span class="dg-sk grow"></span><span class="dg-sk w-20"></span></div>';
+  box.innerHTML = `<div class="dg-skeleton">${row.repeat(n)}</div>`;
+}
+function dgHandoff(box) {
+  if (!box) return;
+  box.classList.remove('dg-handoff');
+  void box.offsetWidth;
+  box.classList.add('dg-handoff');
+  setTimeout(() => box.classList.remove('dg-handoff'), 320);
+}
+
+// ---- teaching empty states (25) ----
+function dgEmptyHtml(o) {
+  const opts = o || {};
+  return `<div class="dg-empty">
+    <span class="dg-empty-ic">${opts.icon || '◇'}</span>
+    <b>${esc(opts.title || 'Nothing here yet')}</b>
+    ${opts.body ? `<p>${esc(opts.body)}</p>` : ''}
+    ${opts.act ? `<button class="small-btn" data-dg-act="${esc(opts.act)}">${esc(opts.actLabel || opts.act)}</button>` : ''}
+    ${opts.hint ? `<span class="dg-empty-hint">${esc(opts.hint)}</span>` : ''}
+  </div>`;
+}
+
+// ---- progress (22) ----
+function dgProgress(box, opts) {
+  const o = opts || {};
+  if (!box) return { set() {}, done() {} };
+  let bar = box.querySelector(':scope > .dg-progress');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.className = 'dg-progress';
+    bar.innerHTML = '<i></i>';
+    box.prepend(bar);
+  }
+  const fill = bar.firstElementChild;
+  const max = Math.max(1, o.max || 100);
+  if (o.indeterminate) bar.classList.add('indeterminate');
+  else fill.style.width = `${Math.min(100, Math.round(((o.value || 0) / max) * 100))}%`;
+  return {
+    set(v, m) {
+      bar.classList.remove('indeterminate');
+      fill.style.width = `${Math.min(100, Math.round((v / Math.max(1, m || max)) * 100))}%`;
+    },
+    done() { bar.remove(); },
+  };
+}
+
+// ---- button to progress (5) ----
+function dgBusy(btn, label) {
+  if (!btn) return { progress() {}, done() {} };
+  const prevHtml = btn.innerHTML;
+  const wasDisabled = btn.disabled;
+  btn.disabled = true;
+  btn.classList.add('dg-busy', 'indeterminate');
+  btn.innerHTML = `<span class="dg-busy-label"><span class="dg-spin"></span>${esc(label || 'Working…')}</span><span class="dg-busy-bar"></span>`;
+  return {
+    progress(p) { btn.classList.remove('indeterminate'); btn.style.setProperty('--dg-progress', String(p)); },
+    done() {
+      btn.classList.remove('dg-busy', 'indeterminate');
+      btn.style.removeProperty('--dg-progress');
+      btn.innerHTML = prevHtml;
+      btn.disabled = wasDisabled;
+    },
+  };
+}
+
+// ---- crossfade icon/text with blur (11) ----
+function dgSwapText(node, next) {
+  if (!node || node.dataset.dgSwapping === '1') return;
+  const text = String(next);
+  if (node.textContent === text) return;
+  const oldSpan = document.createElement('span');
+  oldSpan.className = 'in';
+  oldSpan.textContent = node.textContent;
+  const newSpan = document.createElement('span');
+  newSpan.className = 'out';
+  newSpan.textContent = text;
+  node.dataset.dgSwapping = '1';
+  node.classList.add('dg-swap');
+  node.textContent = '';
+  node.append(oldSpan, newSpan);
+  requestAnimationFrame(() => {
+    oldSpan.className = 'out';
+    newSpan.className = 'in';
+  });
+  setTimeout(() => {
+    node.classList.remove('dg-swap');
+    node.textContent = text;
+    delete node.dataset.dgSwapping;
+  }, 220);
+}
+
+// ---- tap pill glide (3) ----
+function dgGlideSegments() {
+  dgQA('.seg').forEach((seg) => {
+    if (seg.classList.contains('dg-glide')) return;
+    seg.classList.add('dg-glide');
+    const glider = document.createElement('span');
+    glider.className = 'dg-glider';
+    seg.prepend(glider);
+    const move = () => {
+      const on = seg.querySelector('button.on');
+      if (!on) { glider.style.width = '0'; return; }
+      glider.style.width = `${on.offsetWidth}px`;
+      glider.style.transform = `translateX(${on.offsetLeft}px)`;
+    };
+    seg.addEventListener('click', () => requestAnimationFrame(move));
+    if (window.ResizeObserver) new ResizeObserver(move).observe(seg);
+    requestAnimationFrame(move);
+  });
+}
+
+// ---- velocity tilt (8) ----
+function dgTiltInit() {
+  if (dgReduced || !window.matchMedia('(hover: hover)').matches) return;
+  const sel = '.cap-item, .gal-item';
+  let raf = 0;
+  document.addEventListener('pointermove', (e) => {
+    if (e.pointerType !== 'mouse' || raf) return;
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      const card = e.target.closest && e.target.closest(sel);
+      dgQA(`${sel}.dg-tilting`).forEach((c) => { if (c !== card) dgTiltReset(c); });
+      if (!card) return;
+      const r = card.getBoundingClientRect();
+      if (!r.width || !r.height) return;
+      const px = (e.clientX - r.left) / r.width - 0.5;
+      const py = (e.clientY - r.top) / r.height - 0.5;
+      card.classList.add('dg-tilt', 'dg-tilting');
+      card.style.setProperty('--dg-ry', `${(px * 6).toFixed(2)}deg`);
+      card.style.setProperty('--dg-rx', `${(-py * 6).toFixed(2)}deg`);
+    });
+  });
+  function dgTiltReset(c) {
+    c.classList.remove('dg-tilting');
+    c.style.setProperty('--dg-ry', '0deg');
+    c.style.setProperty('--dg-rx', '0deg');
+  }
+  document.addEventListener('pointerout', (e) => {
+    const card = e.target.closest && e.target.closest(sel);
+    if (card && !card.contains(e.relatedTarget)) dgTiltReset(card);
+  });
+}
+
+// ---- rubber band past the edge (12) ----
+function dgRubberBand(box) {
+  if (!box || box.dataset.dgRubber) return;
+  box.dataset.dgRubber = '1';
+  let offset = 0;
+  let timer = null;
+  const apply = () => { box.style.transform = offset ? `translateY(${offset.toFixed(1)}px)` : ''; };
+  const springBack = () => {
+    offset *= 0.78;
+    if (Math.abs(offset) < 0.5) { offset = 0; apply(); return; }
+    apply();
+    requestAnimationFrame(springBack);
+  };
+  box.addEventListener('wheel', (e) => {
+    if (dgReduced) return;
+    const atTop = box.scrollTop <= 0;
+    const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 1;
+    if (!((atTop && e.deltaY < 0) || (atBottom && e.deltaY > 0))) return;
+    offset = Math.max(-46, Math.min(46, offset + e.deltaY * 0.28));
+    apply();
+    clearTimeout(timer);
+    timer = setTimeout(() => requestAnimationFrame(springBack), 130);
+  }, { passive: true });
+}
+
+// ---- origin-aware menus + kebab (6, 16, 24) ----
+function dgMenuInit() {
+  document.addEventListener('click', (e) => {
+    const kebab = e.target.closest('[data-kebab]');
+    const inside = e.target.closest('.dg-row-menu');
+    dgQA('.dg-row-menu:not(.hidden)').forEach((m) => {
+      if (inside && m === inside) return;
+      if (kebab && m === kebab.parentElement.querySelector('.dg-row-menu')) return;
+      m.classList.add('hidden');
+    });
+    if (!kebab) return;
+    const menu = kebab.parentElement.querySelector('.dg-row-menu');
+    if (!menu) return;
+    menu.classList.toggle('hidden');
+    if (!menu.classList.contains('hidden')) {
+      const kr = kebab.getBoundingClientRect();
+      const mr = menu.getBoundingClientRect();
+      let left = Math.min(window.innerWidth - mr.width - 8, kr.right - mr.width);
+      left = Math.max(8, left);
+      let top = kr.bottom + 6;
+      if (top + mr.height > window.innerHeight - 8) top = kr.top - mr.height - 6;
+      menu.style.left = `${Math.round(left)}px`;
+      menu.style.top = `${Math.round(Math.max(8, top))}px`;
+      menu.style.transformOrigin = `${Math.round(kr.left + kr.width / 2 - left)}px ${top < kr.top ? '100%' : '0'}`;
+      const first = menu.querySelector('button');
+      if (first) first.focus();
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') dgQA('.dg-row-menu:not(.hidden)').forEach((m) => m.classList.add('hidden'));
+  });
+}
+
+// ---- hold to confirm (2) + keyboard double-press (9) ----
+function dgHoldInit() {
+  const dangerSel = '[data-sms-act="del"], [data-cap-act="del"], [data-gal-act="del"], [data-geo-act="del"], #btnOtpClear, #btnUnlockClear';
+  let held = null;
+  let raf = 0;
+  let start = 0;
+  let confirmed = null;
+  const armedAt = new WeakMap();
+  const HOLD_MS = 850;
+
+  const cancel = () => {
+    cancelAnimationFrame(raf);
+    if (held) {
+      held.classList.remove('holding');
+      held.style.setProperty('--dg-hold', '0');
+    }
+    held = null;
+  };
+  const begin = (btn) => {
+    cancel();
+    held = btn;
+    btn.classList.add('dg-hold', 'danger', 'holding');
+    start = performance.now();
+    const tick = (t) => {
+      if (!held) return;
+      const p = Math.min(1, (t - start) / HOLD_MS);
+      held.style.setProperty('--dg-hold', p.toFixed(3));
+      if (p >= 1) {
+        const done = held;
+        confirmed = done;
+        cancel();
+        done.click();
+        return;
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+  };
+  document.addEventListener('pointerdown', (e) => {
+    const btn = e.target.closest(dangerSel);
+    if (!btn || btn.disabled) return;
+    e.preventDefault();
+    begin(btn);
+  }, true);
+  ['pointerup', 'pointercancel'].forEach((ev) => document.addEventListener(ev, cancel, true));
+  document.addEventListener('pointermove', (e) => {
+    if (!held) return;
+    const r = held.getBoundingClientRect();
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) cancel();
+  });
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest(dangerSel);
+    if (!btn) return;
+    if (confirmed === btn) { confirmed = null; return; }
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }, true);
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const btn = e.target.closest(dangerSel);
+    if (!btn) return;
+    const at = armedAt.get(btn);
+    if (at && Date.now() - at < 3000) {
+      armedAt.delete(btn);
+      btn.classList.remove('holding');
+      btn.style.setProperty('--dg-hold', '0');
+      confirmed = btn;
+      return;
+    }
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    armedAt.set(btn, Date.now());
+    btn.classList.add('dg-hold', 'danger', 'holding');
+    btn.style.setProperty('--dg-hold', '1');
+    setTimeout(() => {
+      if (armedAt.get(btn)) {
+        armedAt.delete(btn);
+        btn.classList.remove('holding');
+        btn.style.setProperty('--dg-hold', '0');
+      }
+    }, 3000);
+  }, true);
+}
+
+// ---- labels above inputs (19) ----
+function dgLabelsAbove(ids) {
+  (ids || []).forEach((id) => {
+    const inp = el(id);
+    if (!inp || inp.closest('.dg-field')) return;
+    const ph = inp.getAttribute('placeholder');
+    if (!ph) return;
+    const wrap = document.createElement('label');
+    wrap.className = 'dg-field';
+    inp.parentNode.insertBefore(wrap, inp);
+    const lbl = document.createElement('span');
+    lbl.className = 'dg-label';
+    lbl.textContent = ph;
+    wrap.append(lbl, inp);
+  });
+}
+
+// ---- reveal with masks (13) + staged focus (14) ----
+function dgReveal(tab) {
+  if (dgReduced) return;
+  const sec = document.getElementById(`tab-${tab}`);
+  if (!sec) return;
+  sec.classList.remove('dg-mask-reveal', 'dg-stagger');
+  Array.from(sec.children).slice(0, 14).forEach((kid, i) => kid.style.setProperty('--dg-i', String(i)));
+  void sec.offsetWidth;
+  sec.classList.add('dg-mask-reveal', 'dg-stagger');
+  clearTimeout(dgReveal.timer);
+  dgReveal.timer = setTimeout(() => sec.classList.remove('dg-mask-reveal', 'dg-stagger'), 1000);
+}
+
+// ---- disabled buttons explain themselves (26) ----
+function dgWhyInit() {
+  let tip = null;
+  let last = 0;
+  const reasonFor = (btn) => {
+    const id = btn.id;
+    if (id === 'btnPTT') return walkie.connected ? '' : 'Connect the walkie bridge first';
+    if (id === 'btnSmsSend') {
+      if (!state.current) return 'Select a device first';
+      const to = el('smsTo');
+      return to && to.value.trim() ? '' : 'Enter a recipient number';
+    }
+    if (id === 'btnBroadcastRun') return dgQA('input[data-btarget]:checked').length ? '' : 'Check at least one target device';
+    if (id === 'btnDial') return state.current ? '' : 'Select a device first';
+    if (/^btnCam/.test(id) || id === 'btnVoiceStart' || id === 'btnScreenStart') return state.current ? '' : 'Select a device first';
+    if (id === 'btnWalkieStop') return walkie.connected ? '' : 'Nothing is connected';
+    return '';
+  };
+  const refresh = () => {
+    dgQA('button[id][disabled]').forEach((btn) => {
+      const why = reasonFor(btn);
+      if (why) {
+        btn.dataset.dgWhy = why;
+        btn.title = why;
+      } else if (btn.dataset.dgWhy) {
+        delete btn.dataset.dgWhy;
+        btn.removeAttribute('title');
+      }
+    });
+  };
+  refresh();
+  if (window.MutationObserver) {
+    let t = null;
+    new MutationObserver(() => { clearTimeout(t); t = setTimeout(refresh, 80); })
+      .observe(document.body, { attributes: true, attributeFilter: ['disabled'], subtree: true });
+  }
+  document.addEventListener('click', () => setTimeout(refresh, 60));
+  document.addEventListener('pointermove', (e) => {
+    const now = performance.now();
+    if (now - last < 120) return;
+    last = now;
+    const hovered = dgQA('button:disabled').find((b) => b.dataset.dgWhy && b.matches(':hover'));
+    if (!hovered) { if (tip) tip.classList.remove('show'); return; }
+    if (!tip) { tip = document.createElement('div'); tip.className = 'dg-why-tip'; document.body.appendChild(tip); }
+    tip.textContent = hovered.dataset.dgWhy;
+    const r = hovered.getBoundingClientRect();
+    tip.style.left = `${Math.round(r.left + r.width / 2)}px`;
+    tip.style.top = `${Math.round(r.top - 8)}px`;
+    tip.classList.add('show');
+  });
+}
+
+// ---- preserve scroll position (21) ----
+function dgWithScroll(box, fn) {
+  if (!box) return fn();
+  const top = box.scrollTop;
+  const left = box.scrollLeft;
+  const r = fn();
+  box.scrollTop = top;
+  box.scrollLeft = left;
+  return r;
+}
+const dgScrollPos = {};
+
+// ---- empty-state actions + misc wiring ----
+function dgActInit() {
+  document.addEventListener('click', (e) => {
+    const expand = e.target.closest('[data-sms-expand]');
+    if (expand) {
+      const item = expand.closest('.sms-item');
+      if (item) item.classList.toggle('open');
+      return;
+    }
+    const btn = e.target.closest('[data-dg-act]');
+    if (!btn) return;
+    const act = btn.dataset.dgAct;
+    if (act === 'clear-filter') {
+      if (el('smsSearch')) el('smsSearch').value = '';
+      if (el('smsUnreadOnly')) el('smsUnreadOnly').checked = false;
+      renderSms();
+    } else if (act === 'load-sms') loadSms().catch((err) => toast(errMsg(err), 'error'));
+    else if (act === 'load-contacts') loadContacts().catch((err) => toast(errMsg(err), 'error'));
+    else if (act === 'load-calls') loadCallLog().catch((err) => toast(errMsg(err), 'error'));
+    else if (act === 'load-gallery') loadGallery().catch((err) => toast(errMsg(err), 'error'));
+    else if (act === 'load-captures') dargoRefreshCaptures().catch((err) => toast(errMsg(err), 'error'));
+    else if (act === 'refresh-tree') refreshUiTree();
+    else if (act === 'refresh-targets') dargoBroadcastTargets().catch((err) => toast(errMsg(err), 'error'));
+    else if (act === 'open-camera') switchTab('camera');
+  });
+}
+
+function initPolish() {
+  dgGlideSegments();
+  dgMenuInit();
+  dgHoldInit();
+  dgTiltInit();
+  dgWhyInit();
+  dgActInit();
+  ['smsList', 'contactsList', 'callsList', 'capturesGrid', 'galleryGrid', 'walkieLog', 'uiTreeList', 'notifList', 'logcatOut', 'shellLog', 'broadcastResults']
+    .forEach((id) => dgRubberBand(el(id)));
+  dgLabelsAbove(['smsTo', 'smsText', 'geoName', 'geoLat', 'geoLon', 'geoRadius', 'unlockValue', 'backupPath', 'mdmPkg', 'clipValue', 'dialNumber', 'broadcastValue', 'a11yGestureInput', 'screenSecs']);
+  const ptt = el('btnPTT');
+  if (ptt) ptt.classList.add('dg-sticky-main');
+  const mdmLock = el('btnMdmLock');
+  if (mdmLock && mdmLock.parentElement) {
+    mdmLock.classList.add('danger');
+    const sep = document.createElement('span');
+    sep.className = 'dg-danger-sep';
+    mdmLock.parentElement.insertBefore(sep, mdmLock);
+  }
+}
+
+// ---- wrappers on shared app.js behavior ----
+const dgOrigToast = toast;
+toast = function (msg, type) {
+  dgOrigToast(msg, type);
+  if (type !== 'error') return;
+  const fix = dgExplain(msg);
+  const m = document.getElementById('toastMsg');
+  if (!fix || !m) return;
+  const span = document.createElement('span');
+  span.className = 'dg-fix';
+  span.textContent = fix;
+  m.appendChild(span);
+};
+
+const dgOrigSwitchTab = switchTab;
+switchTab = function (tab) {
+  const content = document.querySelector('.content');
+  const prev = state.activeTab;
+  if (content && prev !== tab) dgScrollPos[prev] = content.scrollTop;
+  dgOrigSwitchTab.apply(this, arguments);
+  if (content && prev !== tab) content.scrollTop = dgScrollPos[tab] || 0;
+  if (prev !== tab) dgReveal(tab);
+};
+
+const dgOrigOpenPalette = openPalette;
+openPalette = function () {
+  dgOrigOpenPalette.apply(this, arguments);
+  const pal = el('palette');
+  const btn = el('openPalette');
+  if (!pal || !btn) return;
+  const pr = pal.getBoundingClientRect();
+  const br = btn.getBoundingClientRect();
+  pal.style.transformOrigin = `${Math.round(br.left + br.width / 2 - pr.left)}px ${Math.round(br.top - pr.top)}px`;
+};
+
 // ============================================================== reset / init ===
 
 function dargoReset() {
@@ -1628,10 +2189,12 @@ function dargoReset() {
   dargoWalkieDisconnect();
   smsItems = []; contactItems = []; callItems = []; galleryItems = []; galleryLoadSeq++;
   geoTabLoadedFor = null; lastGeoKey = ''; lastGeoCity = '';
-  const smsBox = el('smsList'); if (smsBox) smsBox.innerHTML = '<div class="placeholder small">Press Refresh to load SMS from the phone.</div>';
-  const cBox = el('contactsList'); if (cBox) cBox.innerHTML = '<div class="placeholder small">Press Refresh to load contacts from the phone.</div>';
-  const callBox = el('callsList'); if (callBox) callBox.innerHTML = '<div class="placeholder small">Press Refresh to load the call log from the phone.</div>';
-  const gBox = el('galleryGrid'); if (gBox) gBox.innerHTML = '<div class="placeholder small">Load photos, videos or audio stored on the phone.</div>';
+  const smsBox = el('smsList'); if (smsBox) smsBox.innerHTML = dgEmptyHtml({ icon: '✉', title: 'SMS inbox not loaded', body: 'Read messages, contacts and calls from the phone when you are ready.', act: 'load-sms', actLabel: 'Load SMS' });
+  const cBox = el('contactsList'); if (cBox) cBox.innerHTML = dgEmptyHtml({ icon: '▤', title: 'Contacts not loaded', body: 'Pull the phone address book into this pane.', act: 'load-contacts', actLabel: 'Load contacts' });
+  const callBox = el('callsList'); if (callBox) callBox.innerHTML = dgEmptyHtml({ icon: '☎', title: 'Call log not loaded', body: 'Read recent calls from the phone.', act: 'load-calls', actLabel: 'Load call log' });
+  const gBox = el('galleryGrid'); if (gBox) gBox.innerHTML = dgEmptyHtml({ icon: '▣', title: 'Gallery is idle', body: 'Load photos, videos or audio stored on the phone.', act: 'load-gallery', actLabel: 'Load media' });
+  const capGrid = el('capturesGrid'); if (capGrid) delete capGrid.dataset.loaded;
+  if (gBox) delete gBox.dataset.loaded;
   setText('galleryMeta', '—');
   setText('smsCount', '0'); setText('contactsCount', '0'); setText('callsCount', '0');
   setBadge('voicePill', 'idle', false); setBadge('screenPill', 'idle', false); setBadge('callPill', 'idle', false);
@@ -1677,6 +2240,7 @@ function initDargo() {
   bindGallery();
   bindBroadcast();
   bindNotifExtras();
+  initPolish();
   const iv = el('trackInterval');
   if (iv) iv.addEventListener('change', () => { if (state.activeTab === 'track') startTrackAuto(); });
   const st = el('notifFilter');
