@@ -4,11 +4,13 @@ import android.content.Context;
 import android.content.pm.PackageManager;
 import android.graphics.ImageFormat;
 import android.graphics.Rect;
+import android.graphics.SurfaceTexture;
 import android.graphics.YuvImage;
 import android.hardware.Camera;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.media.MediaRecorder;
+import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -42,6 +44,9 @@ public class CameraHelper {
     private static MediaRecorder recorder;
     private static String recordPath;
     private static Camera recordCamera = null;
+    private static SurfaceTexture previewSurface = null;
+    private static volatile int previewW = 640;
+    private static volatile int previewH = 480;
 
     private static synchronized void ensureThread() {
         if (handler != null) return;
@@ -139,17 +144,26 @@ public class CameraHelper {
                     try {
                         c.setDisplayOrientation(90);
                     } catch (Throwable ignored) {}
+                    try {
+                        Camera.Size psz = c.getParameters().getPreviewSize();
+                        if (psz != null) { previewW = psz.width; previewH = psz.height; }
+                    } catch (Throwable ignored) {}
+                    try {
+                        // Camera1 needs a bound preview surface before startPreview() delivers frames.
+                        previewSurface = new SurfaceTexture(10);
+                        c.setPreviewTexture(previewSurface);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "camera surface: " + t);
+                    }
                     c.setPreviewCallback(new Camera.PreviewCallback() {
                         @Override public void onPreviewFrame(byte[] data, Camera cam) {
                             long now = System.currentTimeMillis();
                             if (now - lastFrameAt < 120) return;
                             lastFrameAt = now;
                             try {
-                                Camera.Parameters pp = cam.getParameters();
-                                Camera.Size sz = pp.getPreviewSize();
-                                YuvImage yuv = new YuvImage(data, ImageFormat.NV21, sz.width, sz.height, null);
+                                YuvImage yuv = new YuvImage(data, ImageFormat.NV21, previewW, previewH, null);
                                 ByteArrayOutputStream baos = new ByteArrayOutputStream(32768);
-                                yuv.compressToJpeg(new Rect(0, 0, sz.width, sz.height), 68, baos);
+                                yuv.compressToJpeg(new Rect(0, 0, previewW, previewH), 68, baos);
                                 latestFrame = baos.toByteArray();
                             } catch (Throwable ignored) {}
                         }
@@ -194,6 +208,8 @@ public class CameraHelper {
         try { camera.release(); } catch (Throwable ignored) {}
         camera = null;
         latestFrame = null;
+        try { if (previewSurface != null) previewSurface.release(); } catch (Throwable ignored) {}
+        previewSurface = null;
     }
 
     static String close() {
@@ -233,6 +249,14 @@ public class CameraHelper {
             }
         }, false, 0);
         try { latch.await(6000, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+        if (stillPhoto == null) {
+            // Some Camera1 HALs (e.g. Xiaomi virtual-camera hooks) reject takePicture;
+            // fall back to the latest preview frame as a JPEG still.
+            for (int i = 0; i < 10 && latestFrame == null; i++) {
+                try { Thread.sleep(100); } catch (InterruptedException ignored) {}
+            }
+            if (latestFrame != null) return latestFrame;
+        }
         return stillPhoto;
     }
 
@@ -297,61 +321,99 @@ public class CameraHelper {
         final String[] out = new String[]{null};
         runOnCam(new Runnable() {
             @Override public void run() {
+                File dir = ctx.getExternalFilesDir(Environment.DIRECTORY_MOVIES);
+                if (dir == null) dir = ctx.getFilesDir();
+                if (!dir.exists()) dir.mkdirs();
+                File f = new File(dir, "cam-" + System.currentTimeMillis() + ".mp4");
+                Camera c = null;
                 try {
                     releaseCamera();
-                    File dir = ctx.getExternalFilesDir(Environment.DIRECTORY_MOVIES);
-                    if (dir == null) dir = ctx.getFilesDir();
-                    if (!dir.exists()) dir.mkdirs();
-                    File f = new File(dir, "cam-" + System.currentTimeMillis() + ".mp4");
-                    Camera c = Camera.open(id);
+                    c = Camera.open(id);
                     try { c.setDisplayOrientation(90); } catch (Throwable ignored) {}
                     Camera.Parameters p = c.getParameters();
-                    Camera.Size pick = null;
+                    java.util.ArrayList<Camera.Size> cands = new java.util.ArrayList<>();
                     try {
                         List<Camera.Size> vs = p.getSupportedVideoSizes();
                         if (vs == null || vs.isEmpty()) vs = p.getSupportedPreviewSizes();
                         if (vs != null) {
+                            java.util.List<Camera.Size> small = new java.util.ArrayList<>();
+                            java.util.List<Camera.Size> rest = new java.util.ArrayList<>();
                             for (Camera.Size s : vs) {
-                                if (s.width <= 1280 && s.height <= 720) {
-                                    if (pick == null || s.width > pick.width) pick = s;
-                                }
+                                if (s.width <= 1280 && s.height <= 720) small.add(s); else rest.add(s);
                             }
-                            if (pick == null) pick = vs.get(0);
+                            java.util.Collections.sort(small, new java.util.Comparator<Camera.Size>() {
+                                @Override public int compare(Camera.Size a, Camera.Size b) { return b.width - a.width; }
+                            });
+                            java.util.Collections.sort(rest, new java.util.Comparator<Camera.Size>() {
+                                @Override public int compare(Camera.Size a, Camera.Size b) { return a.width - b.width; }
+                            });
+                            cands.addAll(small);
+                            cands.addAll(rest);
                         }
                     } catch (Throwable ignored) {}
-                    if (pick != null) {
-                        try { p.setPreviewSize(pick.width, pick.height); } catch (Throwable ignored) {}
-                        try { c.setParameters(p); } catch (Throwable ignored) {}
-                    }
-                    c.unlock();
-                    MediaRecorder mr = new MediaRecorder();
-                    mr.setCamera(c);
+                    if (cands.isEmpty()) cands.add(null);
                     boolean mic = ctx.checkSelfPermission("android.permission.RECORD_AUDIO") == PackageManager.PERMISSION_GRANTED;
-                    if (mic) mr.setAudioSource(MediaRecorder.AudioSource.MIC);
-                    mr.setVideoSource(MediaRecorder.VideoSource.CAMERA);
-                    mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
-                    if (pick != null) mr.setVideoSize(pick.width, pick.height);
-                    mr.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
-                    if (mic) mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
-                    mr.setVideoEncodingBitRate(4000000);
-                    mr.setOutputFile(f.getAbsolutePath());
-                    mr.prepare();
-                    mr.start();
-                    recordCamera = c;
-                    recorder = mr;
-                    recordPath = f.getAbsolutePath();
-                    out[0] = recordPath;
+                    try {
+                        previewSurface = new SurfaceTexture(10);
+                        c.setPreviewTexture(previewSurface);
+                    } catch (Throwable ignored) {}
+                    String lastErr = null;
+                    // Try camcorder sizes largest-first; retry without audio if the audio encoder is rejected.
+                    for (int pass = 0; pass < (mic ? 2 : 1); pass++) {
+                        boolean withAudio = mic && pass == 0;
+                        for (Camera.Size pick : cands) {
+                            MediaRecorder mr = null;
+                            try {
+                                if (pick != null) {
+                                    try { p.setPreviewSize(pick.width, pick.height); } catch (Throwable ignored) {}
+                                    try { c.setParameters(p); } catch (Throwable ignored) {}
+                                }
+                                c.unlock();
+                                mr = Build.VERSION.SDK_INT >= 31 ? new MediaRecorder(ctx) : new MediaRecorder();
+                                mr.setCamera(c);
+                                if (withAudio) mr.setAudioSource(MediaRecorder.AudioSource.MIC);
+                                mr.setVideoSource(MediaRecorder.VideoSource.CAMERA);
+                                mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+                                if (pick != null) mr.setVideoSize(pick.width, pick.height);
+                                mr.setVideoFrameRate(30);
+                                mr.setVideoEncodingBitRate(4000000);
+                                mr.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
+                                if (withAudio) {
+                                    mr.setAudioSamplingRate(48000);
+                                    mr.setAudioChannels(1);
+                                    mr.setAudioEncodingBitRate(128000);
+                                    mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+                                }
+                                mr.setOrientationHint(90);
+                                mr.setOutputFile(f.getAbsolutePath());
+                                mr.prepare();
+                                mr.start();
+                                recordCamera = c;
+                                recorder = mr;
+                                recordPath = f.getAbsolutePath();
+                                out[0] = recordPath;
+                                return;
+                            } catch (Throwable t) {
+                                lastErr = String.valueOf(t.getMessage()) + (pick != null ? " @" + pick.width + "x" + pick.height : "") + (withAudio ? " +audio" : "");
+                                Log.w(TAG, "video start: " + t);
+                                try { if (mr != null) { mr.reset(); mr.release(); } } catch (Throwable ignored) {}
+                                try { c.lock(); } catch (Throwable ignored) {}
+                                try { f.delete(); } catch (Throwable ignored) {}
+                            }
+                        }
+                    }
+                    err[0] = lastErr;
+                    try { c.release(); } catch (Throwable ignored) {}
+                    c = null;
                 } catch (Throwable t) {
                     err[0] = String.valueOf(t.getMessage());
                     Log.w(TAG, "video start: " + t);
-                    try { if (recorder != null) { recorder.reset(); recorder.release(); } } catch (Throwable ignored) {}
-                    recorder = null;
-                    try { if (recordCamera != null) { recordCamera.lock(); recordCamera.release(); } } catch (Throwable ignored) {}
-                    recordCamera = null;
+                    try { if (c != null) c.release(); } catch (Throwable ignored) {}
                 }
             }
-        }, true, 8000);
+        }, true, 12000);
         if (err[0] != null) return Json.err("video start failed: " + err[0]);
+        if (out[0] == null) return Json.err("video start failed: timeout");
         return Json.ok("\"path\":" + Json.str(out[0]) + ",\"file\":" + Json.str(new File(out[0]).getName()));
     }
 
@@ -364,6 +426,8 @@ public class CameraHelper {
                 recorder = null;
                 try { if (recordCamera != null) { recordCamera.lock(); recordCamera.release(); } } catch (Throwable ignored) {}
                 recordCamera = null;
+                try { if (previewSurface != null) previewSurface.release(); } catch (Throwable ignored) {}
+                previewSurface = null;
             }
         }, true, 5000);
         recordPath = null;

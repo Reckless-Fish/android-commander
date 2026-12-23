@@ -296,11 +296,12 @@ final class LocalApi {
         Uri uri = mediaUri(kind);
         String[] cols;
         if (Build.VERSION.SDK_INT >= 29) {
-            if (isAudio) cols = new String[]{"_id", "display_name", "date_added", "size", "duration", "relative_path"};
-            else cols = new String[]{"_id", "display_name", "date_added", "size", "duration", "width", "height", "relative_path", "bucket_display_name"};
+            if (isAudio) cols = new String[]{"_id", "_display_name", "date_added", "_size", "duration", "relative_path"};
+            else cols = new String[]{"_id", "_display_name", "date_added", "_size", "duration", "width", "height", "relative_path"};
         } else {
-            if (isAudio) cols = new String[]{"_id", "display_name", "date_added", "size", "duration", "_data"};
-            else cols = new String[]{"_id", "display_name", "date_added", "size", "duration", "width", "height", "_data", "bucket_display_name"};
+            if (isAudio) cols = new String[]{"_id", "_display_name", "date_added", "_size", "duration", "_data"};
+            else if (isVideo) cols = new String[]{"_id", "_display_name", "date_added", "_size", "duration", "width", "height", "_data", "bucket_display_name"};
+            else cols = new String[]{"_id", "_display_name", "date_added", "_size", "width", "height", "_data", "bucket_display_name"};
         }
         StringBuilder b = new StringBuilder("{\"ok\":true,\"kind\":").append(Json.str(isVideo ? "videos" : isAudio ? "audio" : "images")).append(",\"items\":[");
         Cursor c = null;
@@ -309,37 +310,49 @@ final class LocalApi {
             int n = 0;
             if (c != null) {
                 int iId = c.getColumnIndex("_id");
-                int iName = c.getColumnIndex("display_name");
+                int iName = c.getColumnIndex("_display_name");
                 int iDate = c.getColumnIndex("date_added");
-                int iSize = c.getColumnIndex("size");
+                int iSize = c.getColumnIndex("_size");
                 int iDur = c.getColumnIndex("duration");
                 int iW = isAudio ? -1 : c.getColumnIndex("width");
                 int iH = isAudio ? -1 : c.getColumnIndex("height");
                 int iRel = Build.VERSION.SDK_INT >= 29 ? c.getColumnIndex("relative_path") : -1;
                 int iData = Build.VERSION.SDK_INT < 29 ? c.getColumnIndex("_data") : -1;
-                int iBucket = isAudio ? -1 : c.getColumnIndex("bucket_display_name");
+                int iBucket = c.getColumnIndex("bucket_display_name");
                 while (c.moveToNext() && n < limit) {
                     long id = c.getLong(iId);
-                    String name = c.getString(iName);
+                    String name = iName >= 0 && !c.isNull(iName) ? c.getString(iName) : "";
+                    if (name == null) name = "";
                     String path = null;
+                    String bucket = null;
                     try {
                         if (iRel >= 0) {
                             String rel = c.getString(iRel);
-                            if (rel != null) path = "/storage/emulated/0/" + rel + name;
+                            if (rel != null) {
+                                String dir = rel.endsWith("/") ? rel : rel + "/";
+                                path = "/storage/emulated/0/" + (dir.startsWith("/") ? dir.substring(1) : dir) + name;
+                                String trimmed = dir.endsWith("/") ? dir.substring(0, dir.length() - 1) : dir;
+                                int slash = trimmed.lastIndexOf('/');
+                                bucket = slash >= 0 ? trimmed.substring(slash + 1) : trimmed;
+                            }
                         } else if (iData >= 0) {
                             path = c.getString(iData);
                         }
                     } catch (Throwable ignored) {}
+                    if (bucket == null && iBucket >= 0) {
+                        try { bucket = c.getString(iBucket); } catch (Throwable ignored) {}
+                    }
+                    if (bucket == null) bucket = "";
                     if (n > 0) b.append(',');
                     b.append("{\"id\":").append(id)
                             .append(",\"uri\":").append(Json.str(uri.toString() + "/" + id))
-                            .append(",\"name\":").append(Json.str(name == null ? "" : name))
-                            .append(",\"date\":").append(c.getLong(iDate) * 1000L)
-                            .append(",\"size\":").append(iSize >= 0 ? c.getLong(iSize) : 0)
+                            .append(",\"name\":").append(Json.str(name))
+                            .append(",\"date\":").append(iDate >= 0 && !c.isNull(iDate) ? c.getLong(iDate) * 1000L : 0L)
+                            .append(",\"size\":").append(iSize >= 0 && !c.isNull(iSize) ? c.getLong(iSize) : 0)
                             .append(",\"duration\":").append(iDur >= 0 && !c.isNull(iDur) ? c.getLong(iDur) : 0)
                             .append(",\"width\":").append(iW >= 0 && !c.isNull(iW) ? c.getInt(iW) : 0)
                             .append(",\"height\":").append(iH >= 0 && !c.isNull(iH) ? c.getInt(iH) : 0)
-                            .append(",\"bucket\":").append(Json.str(iBucket >= 0 && c.getString(iBucket) != null ? c.getString(iBucket) : ""))
+                            .append(",\"bucket\":").append(Json.str(bucket))
                             .append(",\"path\":").append(Json.str(path == null ? "" : path))
                             .append('}');
                     n++;

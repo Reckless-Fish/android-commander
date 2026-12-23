@@ -97,11 +97,18 @@ if (-not $SkipInstall) {
     Write-Host "Installing on device..."
     $target = @()
     if ($Serial -ne "") { $target = @("-s", $Serial) }
-    & $adb @target install -r $out
+    $instOut = (& $adb @target install -r $out 2>&1 | Out-String)
+    Write-Host $instOut.Trim()
     if ($LASTEXITCODE -ne 0) {
-        Write-Host "Install failed (signature change?) - trying uninstall + install..."
-        & $adb @target uninstall com.pramod.androidcommander.agent | Out-Null
-        & $adb @target install $out
-        if ($LASTEXITCODE -ne 0) { throw "adb install failed ($LASTEXITCODE)" }
+        if ($instOut -match 'UPDATE_INCOMPATIBLE|signatures do not match|INSTALL_FAILED_UPDATE_INCOMPATIBLE') {
+            Write-Host "Existing agent has a different signature - uninstalling and reinstalling..."
+            & $adb @target uninstall com.pramod.androidcommander.agent | Out-Null
+            & $adb @target install $out
+            if ($LASTEXITCODE -ne 0) { throw "adb install failed ($LASTEXITCODE)" }
+        } elseif ($instOut -match 'USER_RESTRICTED') {
+            throw "Install blocked by MIUI/Xiaomi: enable Developer options > Install via USB, keep the phone unlocked, and tap Install on the phone when prompted."
+        } else {
+            throw "adb install failed ($LASTEXITCODE)"
+        }
     }
 }

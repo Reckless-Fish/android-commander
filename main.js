@@ -145,11 +145,13 @@ async function engineTick(force = false) {
   if (!serial) return;
   engineBusy = true;
   try {
-    const snap = await device.snapshot(serial);
-    // A disconnected device yields an empty snapshot (no battery level) — skip the tick.
+    const snap = /^agent:/.test(serial) ? await agentSnapshot(serial) : await device.snapshot(serial);
+    // A disconnected device yields an empty snapshot (no battery level) - skip the tick.
     if (!snap || !snap.battery || snap.battery.level == null) return;
-    const p = await agent.ping(serial);
-    snap.agent = p && p.ok ? p : null;
+    if (!/^agent:/.test(serial)) {
+      const p = await agent.ping(serial);
+      snap.agent = p && p.ok ? p : null;
+    }
     if (snap.agent) {
       const loc = await agent.location(serial);
       if (loc && loc.ok) {
@@ -234,7 +236,13 @@ async function requireAgent(serial) {
   const s = serial || currentSerial;
   if (!s) throw new Error('No device selected. Connect a device first.');
   const p = await agent.ping(s);
-  if (!p || !p.ok) throw new Error('Companion Agent is offline. Go to Tools → Install & set up agent, then try again.');
+  if (!p || !p.ok) {
+    if (/^agent:/.test(s)) throw new Error(`D-Argo Agent is not reachable at ${s.slice(6)}. Check the phone is on the same Wi-Fi and the agent service is running.`);
+    let connected = false;
+    try { connected = (await listDevices()).some((d) => d.serial === s && d.state === 'device'); } catch (_) {}
+    if (!connected) throw new Error('Device is disconnected from ADB. Reconnect ADB (Wi-Fi debugging / USB), or open Tools → Agent-only connect and enter the phone\'s IP:8765.');
+    throw new Error('Companion Agent is offline on the phone. Go to Tools → Install & set up agent, then try again.');
+  }
   return { serial: s, info: p };
 }
 
@@ -324,6 +332,35 @@ async function runUnlock(serial, entry) {
   return { ok: true, method: 'pin' };
 }
 
+/** Minimal telemetry snapshot for agent-only (no ADB) connections. */
+async function agentSnapshot(serial) {
+  const p = await agent.ping(serial);
+  if (!p || !p.ok) return null;
+  const snap = {
+    ts: Date.now(),
+    device: {
+      model: p.model || 'Unknown', manufacturer: p.manufacturer || '',
+      android: p.android || '', sdk: p.sdk != null ? String(p.sdk) : '', serial,
+    },
+    battery: { level: p.battery != null ? p.battery : null, status: 'Unknown', health: 'Unknown', temperature: null, voltage: null, plugged: null, present: true },
+    screen: { on: null, wakefulness: null },
+    foreground: { package: null, activity: null },
+    network: { interfaces: [], defaultRoute: null, ip: p.ip || null, interface: null, rxBytes: null, txBytes: null, wifiEnabled: null, mobileData: null, airplane: null },
+    uptimeSeconds: null,
+    storage: [],
+    memory: null,
+    location: null,
+    sim: { simOperator: '', carrier: '', simState: '', networkType: '', simNumeric: '' },
+    agent: p,
+  };
+  try {
+    const loc = await agent.location(serial);
+    if (loc && loc.ok) snap.location = { lat: loc.lat, lon: loc.lon, accuracy: loc.accuracy, provider: loc.provider, ageMs: loc.ageMs, source: 'Companion Agent (device GPS/network)' };
+    else if (loc) snap.locationError = loc.error;
+  } catch (_) {}
+  return snap;
+}
+
 function memInfo(text) {
   const kb = (k) => { const m = String(text).match(new RegExp(k + ':\\s*(\\d+)')); return m ? Number(m[1]) * 1024 : null; };
   return { total: kb('MemTotal'), free: kb('MemFree'), available: kb('MemAvailable') };
@@ -344,6 +381,7 @@ async function stopScreenRecord() {
   let pullErr = null;
   try { cap = await pullToCapture(rec.serial, rec.file, 'screen'); } catch (e) { pullErr = e.message || String(e); }
   try { await shell(rec.serial, `rm -f "${rec.file}"`, { timeout: 6000 }); } catch (_) {}
+  if (cap && !cap.size) { cap = null; pullErr = 'Screen recording was empty — the phone screen was probably off'; }
   audit.add(rec.serial, 'capture', `Screen recording ${cap ? 'saved → ' + cap.name : 'failed: ' + pullErr}`, !!cap);
   if (!cap) throw new Error(pullErr || 'Screen recording could not be pulled');
   return cap;
@@ -573,9 +611,12 @@ function registerIpc() {
   // ---- tracking ----
   ipcMain.handle('track:snapshot', async () => {
     const s = requireSerial();
-    const snap = await device.snapshot(s);
-    const p = await agent.ping(s);
-    snap.agent = p && p.ok ? p : null;
+    const snap = /^agent:/.test(s) ? await agentSnapshot(s) : await device.snapshot(s);
+    if (!snap) throw new Error('Agent is not responding');
+    if (!/^agent:/.test(s)) {
+      const p = await agent.ping(s);
+      snap.agent = p && p.ok ? p : null;
+    }
     if (snap.agent) {
       const loc = await agent.location(s);
       if (loc && loc.ok) {
@@ -1048,6 +1089,9 @@ function registerIpc() {
     if (screenRec) throw new Error('Screen recording already running');
     const limit = Math.max(5, Math.min(300, Number(seconds) || 180));
     const file = `/sdcard/dargo-screen-${Date.now()}.mp4`;
+    // screenrecord writes an empty file when the display is off, so wake the screen first.
+    try { await shell(s, 'input keyevent 224', { timeout: 6000 }); } catch (_) {}
+    await new Promise((r) => setTimeout(r, 350));
     const proc = spawn(findAdb(), ['-s', s, 'shell', 'screenrecord', '--time-limit', String(limit), file], { windowsHide: true });
     screenRec = { proc, file, serial: s, startedAt: Date.now(), limit };
     proc.on('exit', () => { /* stopped via UI or time limit */ });
@@ -1103,12 +1147,14 @@ function registerIpc() {
     const { serial } = await requireAgent();
     const r = await agent.call(serial, '/sms/read', { ids: Array.isArray(ids) ? ids.join(',') : String(ids || ''), read: read !== false }, 10000);
     if (!r || !r.ok) throw new Error((r && r.error) || 'SMS update failed');
+    if (!r.updated) throw new Error('Android only lets the default SMS app change read state — this phone blocked the update');
     return r;
   });
   ipcMain.handle('sms:delete', async (_e, { ids }) => {
     const { serial } = await requireAgent();
     const r = await agent.call(serial, '/sms/delete', { ids: Array.isArray(ids) ? ids.join(',') : String(ids || '') }, 10000);
     if (!r || !r.ok) throw new Error((r && r.error) || 'SMS delete failed');
+    if (!r.deleted) throw new Error('Android only lets the default SMS app delete messages — this phone blocked the delete');
     audit.add(serial, 'sms', `Deleted ${(Array.isArray(ids) ? ids.length : 1)} SMS message(s)`, true);
     return r;
   });
@@ -1385,14 +1431,14 @@ function registerIpc() {
   ipcMain.handle('storage:analyze', async () => {
     const s = requireSerial();
     const topRaw = await shell(s, 'du -sk /sdcard/* 2>/dev/null | sort -rn | head -18', { timeout: 60000 });
-    const bigRaw = await shell(s, 'du -ak /sdcard 2>/dev/null | sort -rn | head -80', { timeout: 120000 });
+    const bigRaw = await shell(s, 'du -ak /sdcard/ 2>/dev/null | sort -rn | head -80', { timeout: 120000 });
     const parse = (raw) => String(raw || '').split(/\r?\n/).map((line) => {
       const m = line.match(/^\s*(\d+)\s+(.+)$/);
       return m ? { kb: Number(m[1]), bytes: Number(m[1]) * 1024, path: m[2].trim() } : null;
     }).filter(Boolean);
     const categories = parse(topRaw);
     const topLevel = new Set(categories.map((c) => c.path));
-    const largest = parse(bigRaw).filter((x) => !topLevel.has(x.path)).slice(0, 24);
+    const largest = parse(bigRaw).filter((x) => !topLevel.has(x.path) && x.path !== '/sdcard/').slice(0, 24);
     audit.add(s, 'storage', `Storage analysis: ${categories.length} top-level folders scanned`, true);
     return { categories, largest };
   });
@@ -1442,7 +1488,26 @@ function registerIpc() {
     audit.add(s, 'audio', `Volume ${stream} → ${percent}%`, true);
     return r;
   });
-  ipcMain.handle('clipboard:get', async () => agentExtras(requireSerial(), '/clipboard/get', null, 7000));
+  ipcMain.handle('clipboard:get', async () => {
+    const s = requireSerial();
+    try {
+      return await agentExtras(s, '/clipboard/get', null, 7000);
+    } catch (e) {
+      if (!/clipboard empty/i.test(e.message || '')) throw e;
+      // Android 10+ only lets the focused app read the clipboard. Briefly bring the
+      // agent's activity to the front, read it, then return to the previous app.
+      let prev = '';
+      try { prev = await shell(s, 'dumpsys activity activities | grep -m1 topResumedActivity', { timeout: 6000 }); } catch (_) {}
+      try { await shell(s, 'am start -n com.pramod.androidcommander.agent/.MainActivity', { timeout: 8000 }); } catch (_) {}
+      await new Promise((r) => setTimeout(r, 900));
+      let r = null;
+      try { r = await agentExtras(s, '/clipboard/get', null, 7000); } catch (_) {}
+      const m = String(prev || '').match(/ ([a-zA-Z0-9_.]+\/[a-zA-Z0-9_.$]+)/);
+      if (m && !/androidcommander/.test(m[1])) { try { await shell(s, `am start -n ${m[1]}`, { timeout: 8000 }); } catch (_) {} }
+      if (r) return r;
+      throw new Error('Phone clipboard is empty (or the screen is locked — Android only lets the foreground app read it)');
+    }
+  });
   ipcMain.handle('clipboard:set', async (_e, { text }) => {
     const s = requireSerial();
     const r = await agentExtras(s, '/clipboard/set', { text: text == null ? '' : String(text) }, 7000);

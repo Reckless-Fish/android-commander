@@ -125,12 +125,14 @@ async function setup(serial, apkPath) {
   let ins = await sh(['install', '-r', apkPath], 180000);
   log.push('install: ' + (ins.split(/\r?\n/).pop() || ''));
   let ok = /Success/i.test(ins);
-  if (!ok && /UPDATE_INCOMPATIBLE|signatures do not match/i.test(ins)) {
-    log.push('existing agent has a different signature — replacing it');
+  if (!ok && /UPDATE_INCOMPATIBLE|signatures do not match|INSTALL_FAILED_UPDATE_INCOMPATIBLE/i.test(ins)) {
+    log.push('existing agent has a different signature - replacing it');
     await sh(['uninstall', PKG], 60000);
     ins = await sh(['install', apkPath], 180000);
     log.push('install: ' + (ins.split(/\r?\n/).pop() || ''));
     ok = /Success/i.test(ins);
+  } else if (!ok && /USER_RESTRICTED/i.test(ins)) {
+    log.push('MIUI/Xiaomi blocked the install: enable Developer options > Install via USB, keep the phone unlocked, and tap Install on the phone when prompted.');
   }
 
   const perms = [
@@ -180,7 +182,15 @@ async function setup(serial, apkPath) {
 
   await bind(serial);
   await new Promise((r) => setTimeout(r, 1200));
-  const p = await ping(serial);
+  let p = await ping(serial);
+  if (p && p.ok && !p.notificationAccess) {
+    // Updating an installed agent can leave an already-allowed listener unbound until the setting changes.
+    await sh(['shell', 'cmd', 'notification', 'disallow_listener', `${PKG}/${PKG}.NotifListener`]);
+    await new Promise((r) => setTimeout(r, 700));
+    await sh(['shell', 'cmd', 'notification', 'allow_listener', `${PKG}/${PKG}.NotifListener`]);
+    await new Promise((r) => setTimeout(r, 2500));
+    p = await ping(serial);
+  }
   if (p && p.ok) {
     log.push(`agent online: v${p.version} · walkie ${p.walkie ? 'ready' : 'off'} · notif ${p.notificationAccess ? 'connected' : 'pending'} · a11y ${p.accessibility ? 'enabled' : 'pending'}`);
   } else {
